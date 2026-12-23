@@ -1,0 +1,90 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/philia-util",
+    "crates/philia-connect",
+    "crates/philia-protocol",
+    "crates/philia-onebot",
+    "crates/philia-milky",
+    "crates/philia-oicq",
+    "crates/philia-plugin",
+    "crates/philia-project",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-only"
+authors = ["TimeRainStarSky", "JD1433223 <ngj291457@163.com>"]
+repository = "https://github.com/TRSSo/philia-rs"
+
+[workspace.dependencies]
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+crc32fast = "1"
+flate2 = "1"
+futures-util = "0.3"
+http = "1"
+md-5 = "0.10"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rmp-serde = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+sha2 = "0.10"
+sha3 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.26"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+ulid = { version = "1", features = ["serde"] }
+url = "2"
+zstd = "0.13"
+
+philia-util = { path = "crates/philia-util" }
+philia-connect = { path = "crates/philia-connect" }
+philia-protocol = { path = "crates/philia-protocol" }
+philia-onebot = { path = "crates/philia-onebot" }
+philia-milky = { path = "crates/philia-milky" }
+philia-oicq = { path = "crates/philia-oicq" }
+philia-plugin = { path = "crates/philia-plugin" }
+philia-project = { path = "crates/philia-project" }
+
+[package]
+name = "philia"
+description = "Philia universal chat application interface standard and Rust implementation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "philia"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+philia-util.workspace = true
+philia-connect.workspace = true
+philia-protocol.workspace = true
+philia-onebot.workspace = true
+philia-milky.workspace = true
+philia-oicq.workspace = true
+philia-plugin.workspace = true
+philia-project.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+tokio-tungstenite.workspace = true

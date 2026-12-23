@@ -1,0 +1,452 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use philia_util::{PhiliaError, Result};
+use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio::sync::{Notify, mpsc};
+use tokio::task::JoinHandle;
+use tracing::{debug, warn};
+
+use crate::RpcEndpoint;
+use crate::client::RpcSession;
+use crate::encoder::Encoder;
+use crate::handle::HandleMap;
+use crate::protocol::{
+    ConnectOptions, MetaInfo, check_meta_version, disconnected_error, timeout_error,
+};
+use crate::socket::address::parse_tcp_address;
+use crate::socket::framing::{FrameDecoder, write_framed};
+
+pub(crate) async fn perform_socket_handshake<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    decoder: &mut FrameDecoder,
+    local_meta: &MetaInfo,
+    timeout: Duration,
+) -> Result<(MetaInfo, Encoder)>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let hs_encoder = Encoder::default_handshake();
+    let local_bytes = hs_encoder.encode(local_meta)?;
+    write_framed(writer, &local_bytes).await.map_err(|e| {
+        PhiliaError::new("IoError", format!("Failed to send handshake metadata: {e}"))
+    })?;
+
+    let remote_frame = tokio::time::timeout(timeout, async {
+        let mut tmp = [0u8; 4096];
+        loop {
+            if let Some(frame) = decoder.next_frame() {
+                return Ok::<Vec<u8>, PhiliaError>(frame);
+            }
+            let n = reader.read(&mut tmp).await.map_err(|e| {
+                PhiliaError::new("IoError", format!("Failed to read handshake metadata: {e}"))
+            })?;
+            if n == 0 {
+                return Err(disconnected_error(
+                    "Connection closed during metadata handshake",
+                ));
+            }
+            decoder.push(&tmp[..n]);
+        }
+    })
+    .await
+    .map_err(|_| timeout_error(timeout))??;
+
+    let remote_meta: MetaInfo = hs_encoder.decode(&remote_frame).map_err(|e| {
+        PhiliaError::new(
+            "HandshakeError",
+            format!("Failed to parse remote metadata: {e}"),
+        )
+    })?;
+    check_meta_version(local_meta, &remote_meta)?;
+    let encoder = Encoder::negotiate(
+        &local_meta.encoders_config(),
+        &remote_meta.encoders_config(),
+    )?;
+    Ok((remote_meta, encoder))
+}
+
+pub(crate) fn spawn_socket_io<R, W>(
+    session: Arc<RpcSession>,
+    mut reader: R,
+    mut writer: W,
+    mut decoder: FrameDecoder,
+    mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    on_close: Option<Box<dyn FnOnce() + Send>>,
+) -> JoinHandle<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        // Drain any trailing RPC frames that arrived in the same read as handshake metadata.
+        while let Some(frame_bytes) = decoder.next_frame() {
+            if let Err(err) = session.on_raw_bytes(&frame_bytes) {
+                debug!(%err, "failed to process buffered post-handshake frame");
+                session.close();
+                if let Some(cb) = on_close {
+                    cb();
+                }
+                return;
+            }
+        }
+
+        let writer_session = Arc::clone(&session);
+        let write_task = tokio::spawn(async move {
+            while let Some(bytes) = rx.recv().await {
+                if let Err(err) = write_framed(&mut writer, &bytes).await {
+                    debug!(%err, "socket write failed");
+                    writer_session.close();
+                    break;
+                }
+            }
+        });
+
+        let mut tmp = [0u8; 8192];
+        loop {
+            match reader.read(&mut tmp).await {
+                Ok(0) => {
+                    debug!("socket peer closed connection");
+                    break;
+                }
+                Ok(n) => {
+                    decoder.push(&tmp[..n]);
+                    let mut failed = false;
+                    while let Some(frame_bytes) = decoder.next_frame() {
+                        if let Err(err) = session.on_raw_bytes(&frame_bytes) {
+                            debug!(%err, "socket decode/dispatch error");
+                            failed = true;
+                            break;
+                        }
+                    }
+                    if failed {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    debug!(%err, "socket read error");
+                    break;
+                }
+            }
+        }
+
+        session.close();
+        write_task.abort();
+        let _ = write_task.await;
+        if let Some(cb) = on_close {
+            cb();
+        }
+    })
+}
+
+enum RawSocket {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixStream),
+}
+
+async fn connect_raw(path: &str) -> Result<RawSocket> {
+    if path.starts_with("tcp://") {
+        let (host, port) = parse_tcp_address(path)?;
+        let connect_host = if host.is_empty() { "127.0.0.1" } else { &host };
+        let addr = if connect_host.contains(':') && !connect_host.starts_with('[') {
+            format!("[{connect_host}]:{port}")
+        } else {
+            format!("{connect_host}:{port}")
+        };
+        let stream = TcpStream::connect(&addr).await.map_err(|e| {
+            PhiliaError::new("ConnectError", format!("TCP connect {addr} failed: {e}"))
+        })?;
+        let _ = stream.set_nodelay(true);
+        Ok(RawSocket::Tcp(stream))
+    } else {
+        #[cfg(unix)]
+        {
+            let socket_path = crate::socket::address::resolve_unix_socket_path(path);
+            let stream = tokio::net::UnixStream::connect(&socket_path)
+                .await
+                .map_err(|e| {
+                    PhiliaError::new(
+                        "ConnectError",
+                        format!("Unix connect {} failed: {e}", socket_path.display()),
+                    )
+                })?;
+            Ok(RawSocket::Unix(stream))
+        }
+        #[cfg(not(unix))]
+        {
+            Err(PhiliaError::new(
+                "ConnectError",
+                "Unix domain sockets are not supported on this platform",
+            ))
+        }
+    }
+}
+
+/// Socket RPC client supporting TCP IPv4/IPv6 and Unix Domain Sockets.
+pub struct SocketClient {
+    handle: Arc<HandleMap>,
+    opts: ConnectOptions,
+    path: Mutex<String>,
+    session: Mutex<Option<Arc<RpcSession>>>,
+    io_task: Mutex<Option<JoinHandle<()>>>,
+    reconnect_task: Mutex<Option<JoinHandle<()>>>,
+    connecting: AtomicBool,
+    stopped: AtomicBool,
+    close_notify: Arc<Notify>,
+}
+
+impl SocketClient {
+    pub fn new(handle: HandleMap, opts: ConnectOptions) -> Arc<Self> {
+        Arc::new(Self {
+            handle: Arc::new(handle),
+            opts,
+            path: Mutex::new(String::new()),
+            session: Mutex::new(None),
+            io_task: Mutex::new(None),
+            reconnect_task: Mutex::new(None),
+            connecting: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            close_notify: Arc::new(Notify::new()),
+        })
+    }
+
+    pub fn from_defaults(handle: HandleMap) -> Arc<Self> {
+        Self::new(handle, ConnectOptions::default())
+    }
+
+    pub fn handle(&self) -> &Arc<HandleMap> {
+        &self.handle
+    }
+
+    pub fn session(&self) -> Option<Arc<RpcSession>> {
+        self.session.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn remote_meta(&self) -> Option<MetaInfo> {
+        self.session().and_then(|s| s.remote_meta())
+    }
+
+    /// Connect without auto-reconnect. Rejects overlapping connect attempts.
+    pub async fn connect(self: &Arc<Self>, path: &str) -> Result<()> {
+        if self.is_open() {
+            return Err(PhiliaError::new("ConnectError", "Connection already open"));
+        }
+        if self
+            .connecting
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(PhiliaError::new(
+                "ConnectError",
+                "Connection already establishing",
+            ));
+        }
+
+        if path.is_empty() {
+            self.connecting.store(false, Ordering::SeqCst);
+            return Err(PhiliaError::new("ConnectError", "Connection path is empty"));
+        }
+
+        *self.path.lock().expect("path poisoned") = path.to_string();
+        self.stopped.store(false, Ordering::SeqCst);
+
+        let res = self.connect_once(path, None).await;
+        self.connecting.store(false, Ordering::SeqCst);
+        res
+    }
+
+    /// Connect with automatic reconnect on failure/disconnect.
+    /// Pre-disconnect pending requests are rejected and never replayed after reconnect.
+    pub fn connect_with_reconnect(
+        self: &Arc<Self>,
+        path: &str,
+        initial_delay: Duration,
+    ) -> Result<()> {
+        if self.is_open() {
+            return Err(PhiliaError::new("ConnectError", "Connection already open"));
+        }
+        if self
+            .connecting
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(PhiliaError::new(
+                "ConnectError",
+                "Connection already establishing",
+            ));
+        }
+        if path.is_empty() {
+            self.connecting.store(false, Ordering::SeqCst);
+            return Err(PhiliaError::new("ConnectError", "Connection path is empty"));
+        }
+
+        let path_owned = path.to_string();
+        *self.path.lock().expect("path poisoned") = path_owned.clone();
+        self.stopped.store(false, Ordering::SeqCst);
+
+        let client = Arc::clone(self);
+        let notify = Arc::clone(&self.close_notify);
+        let step = self.opts.timeout.send;
+        let task = tokio::spawn(async move {
+            let mut delay = initial_delay;
+            loop {
+                if client.stopped.load(Ordering::SeqCst) {
+                    client.connecting.store(false, Ordering::SeqCst);
+                    return;
+                }
+                let disconnected = Arc::new(Notify::new());
+                let disc_cb = Arc::clone(&disconnected);
+                match client
+                    .connect_once(
+                        &path_owned,
+                        Some(Box::new(move || disc_cb.notify_waiters())),
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        client.connecting.store(false, Ordering::SeqCst);
+                        delay = initial_delay;
+                        tokio::select! {
+                            () = disconnected.notified() => {},
+                            () = notify.notified() => return,
+                        }
+                    }
+                    Err(err) => {
+                        warn!(%err, "socket connect failed, will retry");
+                    }
+                }
+
+                if client.stopped.load(Ordering::SeqCst) {
+                    client.connecting.store(false, Ordering::SeqCst);
+                    return;
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(delay) => {
+                        delay = delay.saturating_add(step);
+                    }
+                    () = notify.notified() => {
+                        client.connecting.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                }
+            }
+        });
+        *self.reconnect_task.lock().expect("reconnect task poisoned") = Some(task);
+        Ok(())
+    }
+
+    async fn connect_once(
+        self: &Arc<Self>,
+        path: &str,
+        on_close: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<()> {
+        let raw = connect_raw(path).await?;
+        let timeout = self.opts.timeout.send;
+        let (remote_meta, encoder, io_task, session) = match raw {
+            RawSocket::Tcp(stream) => {
+                let (mut reader, mut writer) = stream.into_split();
+                let mut decoder = FrameDecoder::new();
+                let (remote_meta, encoder) = perform_socket_handshake(
+                    &mut reader,
+                    &mut writer,
+                    &mut decoder,
+                    &self.opts.meta,
+                    timeout,
+                )
+                .await?;
+                let (tx, rx) = mpsc::unbounded_channel();
+                let session = RpcSession::new(
+                    self.opts.meta.clone(),
+                    Some(remote_meta.clone()),
+                    encoder,
+                    self.opts.timeout.clone(),
+                    Arc::clone(&self.handle),
+                    tx,
+                );
+                let io =
+                    spawn_socket_io(Arc::clone(&session), reader, writer, decoder, rx, on_close);
+                (remote_meta, encoder, io, session)
+            }
+            #[cfg(unix)]
+            RawSocket::Unix(stream) => {
+                let (mut reader, mut writer) = stream.into_split();
+                let mut decoder = FrameDecoder::new();
+                let (remote_meta, encoder) = perform_socket_handshake(
+                    &mut reader,
+                    &mut writer,
+                    &mut decoder,
+                    &self.opts.meta,
+                    timeout,
+                )
+                .await?;
+                let (tx, rx) = mpsc::unbounded_channel();
+                let session = RpcSession::new(
+                    self.opts.meta.clone(),
+                    Some(remote_meta.clone()),
+                    encoder,
+                    self.opts.timeout.clone(),
+                    Arc::clone(&self.handle),
+                    tx,
+                );
+                let io =
+                    spawn_socket_io(Arc::clone(&session), reader, writer, decoder, rx, on_close);
+                (remote_meta, encoder, io, session)
+            }
+        };
+
+        let _ = (remote_meta, encoder);
+        *self.session.lock().expect("session poisoned") = Some(session);
+        *self.io_task.lock().expect("io task poisoned") = Some(io_task);
+        Ok(())
+    }
+
+    pub async fn close(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.connecting.store(false, Ordering::SeqCst);
+        self.close_notify.notify_waiters();
+
+        let rt = self
+            .reconnect_task
+            .lock()
+            .expect("reconnect task poisoned")
+            .take();
+        if let Some(rt) = rt {
+            rt.abort();
+            let _ = rt.await;
+        }
+        let session = self.session.lock().expect("session poisoned").take();
+        if let Some(session) = session {
+            session.close();
+        }
+        let io = self.io_task.lock().expect("io task poisoned").take();
+        if let Some(io) = io {
+            io.abort();
+            let _ = io.await;
+        }
+    }
+}
+
+#[async_trait]
+impl RpcEndpoint for SocketClient {
+    fn id(&self) -> &str {
+        &self.opts.meta.id
+    }
+
+    fn is_open(&self) -> bool {
+        self.session().map(|s| s.is_open()).unwrap_or(false)
+    }
+
+    async fn request_raw(&self, method: &str, params: Value) -> Result<Value> {
+        let session = self
+            .session()
+            .ok_or_else(|| disconnected_error("Connection closed"))?;
+        session.request(method, params).await
+    }
+}
