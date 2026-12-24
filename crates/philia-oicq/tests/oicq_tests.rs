@@ -825,10 +825,11 @@ fn test_oicq_to_philia_media_variants() {
 
 #[test]
 fn test_oicq_to_philia_local_file_read() {
-    let path = std::env::temp_dir().join(format!("philia_oicq_local_{}.bin", timestamp()));
+    let path =
+        std::env::temp_dir().join(format!("philia_oicq_local_{}.bin", philia_util::new_ulid()));
     std::fs::write(&path, b"disk-bytes").unwrap();
     let elems = vec![segment::file(
-        format!("file://{}", path.display()),
+        philia_util::path_to_file_uri(&path).unwrap(),
         None,
         None,
     )];

@@ -1143,11 +1143,12 @@ pub(crate) fn prepare_file_segment(
                 philia_protocol::FileSegment::from_url(name.unwrap_or_default(), s)
             }
             FileSource::Str(s) => {
-                let path = s.strip_prefix("file://").unwrap_or(s);
-                if std::path::Path::new(path).exists() {
-                    if let Ok(bytes) = std::fs::read(path) {
+                let resolved = philia_util::file_uri_to_path(s);
+                let path_str = resolved.to_string_lossy();
+                if resolved.exists() {
+                    if let Ok(bytes) = std::fs::read(&resolved) {
                         let derived = name.filter(|n| !n.is_empty()).unwrap_or_else(|| {
-                            std::path::Path::new(path)
+                            resolved
                                 .file_name()
                                 .and_then(|f| f.to_str())
                                 .unwrap_or_default()
@@ -1157,10 +1158,16 @@ pub(crate) fn prepare_file_segment(
                             encode_bytes_base64(&bytes),
                         )
                     } else {
-                        philia_protocol::FileSegment::from_path(name.unwrap_or_default(), path)
+                        philia_protocol::FileSegment::from_path(
+                            name.unwrap_or_default(),
+                            path_str.as_ref(),
+                        )
                     }
                 } else {
-                    philia_protocol::FileSegment::from_path(name.unwrap_or_default(), path)
+                    philia_protocol::FileSegment::from_path(
+                        name.unwrap_or_default(),
+                        path_str.as_ref(),
+                    )
                 }
             }
         }

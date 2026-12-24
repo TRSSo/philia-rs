@@ -563,7 +563,10 @@ async fn test_hook_wait_resolves_and_times_out_cleanly() {
             .await
     });
 
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while host.dispatcher.hooks.is_empty().await && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     host.dispatch_event("c1", make_event("message", "user", "u42", None, "answer"))
         .await;
 
@@ -670,7 +673,10 @@ async fn test_plugin_manager_schedule_cancels_cleanly_on_stop() {
 
     mgr.exec_start().await;
     assert_eq!(mgr.active_schedule_count().await, 1);
-    tokio::time::sleep(Duration::from_millis(90)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while ticks.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert!(ticks.load(Ordering::SeqCst) >= 1);
 
     mgr.exec_stop().await;

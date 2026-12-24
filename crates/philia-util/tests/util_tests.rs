@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use philia_util::{
     LogEntry, LogLevel, LoggerManager, MatchMode, ModeMatch, PhiliaError, StringOrList,
-    TcpEndpoint, find_arrays, format_category, format_date, format_datetime, format_time,
-    get_project_dir, is_equal_value, is_equal_value_with_depth, is_sub_value,
+    TcpEndpoint, file_uri_to_path, find_arrays, format_category, format_date, format_datetime,
+    format_time, get_project_dir, is_equal_value, is_equal_value_with_depth, is_sub_value,
     is_sub_value_with_depth, make_config, make_config_with_keep, merge_yaml, new_ulid,
     parse_tcp_address, string_or_buffer, string_or_buffer_lossy, string_or_buffer_or_base64,
     to_bytes, truncate_log, unix_timestamp_ms, unix_timestamp_sec,
@@ -390,6 +390,14 @@ async fn to_bytes_base64_and_files() {
     let file_url = url::Url::from_file_path(&file_path).unwrap().to_string();
     let by_url = to_bytes(&file_url).await.unwrap();
     assert_eq!(by_url, vec![1, 2, 3, 4]);
+    assert_eq!(file_uri_to_path(&file_url), file_path);
+
+    let spaced_path = dir.join("space name.bin");
+    std::fs::write(&spaced_path, [9u8, 8, 7]).unwrap();
+    let spaced_url = url::Url::from_file_path(&spaced_path).unwrap().to_string();
+    assert!(spaced_url.contains("%20"));
+    assert_eq!(file_uri_to_path(&spaced_url), spaced_path);
+    assert_eq!(to_bytes(&spaced_url).await.unwrap(), vec![9, 8, 7]);
 
     assert!(
         to_bytes(dir.join("missing.bin").to_str().unwrap())
