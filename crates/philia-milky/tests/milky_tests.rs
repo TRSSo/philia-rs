@@ -1662,3 +1662,108 @@ async fn event_converter_group_name_change_supports_legacy_name_field() {
     .unwrap();
   assert_eq!(ev.change, Some(json!({ "name": "LegacyRenamed" })));
 }
+
+#[tokio::test]
+async fn extend_api_spec_parameters_and_send_file_compat() {
+  let transport = Arc::new(MockTransport::with_handler(|action, p| match action {
+    "send_group_message_reaction" => {
+      assert_eq!(p["group_id"], 200);
+      assert_eq!(p["message_seq"], 42);
+      assert_eq!(p["reaction"], "128077");
+      assert_eq!(p["reaction_type"], "emoji");
+      Ok(json!({}))
+    }
+    "send_profile_like" => {
+      assert_eq!(p["user_id"], 101);
+      assert_eq!(p["count"], 5);
+      Ok(json!({}))
+    }
+    "get_group_files" => {
+      assert_eq!(p["group_id"], 200);
+      assert_eq!(p["parent_folder_id"], "/docs");
+      Ok(json!({ "files": [], "folders": [] }))
+    }
+    "rename_group_file" => {
+      assert_eq!(p["group_id"], 200);
+      assert_eq!(p["file_id"], "fid-1");
+      assert_eq!(p["new_file_name"], "renamed.pdf");
+      Ok(json!({}))
+    }
+    "move_group_file" => {
+      assert_eq!(p["group_id"], 200);
+      assert_eq!(p["file_id"], "fid-1");
+      assert_eq!(p["parent_folder_id"], "/old");
+      assert_eq!(p["target_folder_id"], "/new");
+      Ok(json!({}))
+    }
+    "upload_group_file" => {
+      assert_eq!(p["group_id"], 200);
+      assert_eq!(p["file_name"], "hello.bin");
+      if let Some(pid) = p.get("parent_folder_id").and_then(Value::as_str) {
+        assert_eq!(pid, "/uploads");
+      }
+      assert_eq!(p["file_uri"], "base64://AQID");
+      Ok(json!({ "file_id": "up-1" }))
+    }
+    other => panic!("unexpected milky action: {other}"),
+  }));
+
+  let api = MilkyApiConverter::new(transport);
+
+  api
+    .call_raw(
+      "setReaction",
+      json!({ "gid": "200", "seq": 42, "eid": "128077", "etype": "emoji" }),
+    )
+    .await
+    .unwrap();
+
+  api
+    .call_raw("sendUserLike", json!({ "id": "101", "times": 5 }))
+    .await
+    .unwrap();
+
+  api
+    .call_raw("getGroupFSDir", json!({ "id": "200", "pid": "/docs" }))
+    .await
+    .unwrap();
+  api
+    .call_raw(
+      "renameGroupFSFile",
+      json!({ "id": "200", "fid": "fid-1", "name": "renamed.pdf" }),
+    )
+    .await
+    .unwrap();
+  api
+    .call_raw(
+      "moveGroupFSFile",
+      json!({ "id": "200", "fid": "fid-1", "pid": "/old", "tid": "/new" }),
+    )
+    .await
+    .unwrap();
+  let up = api
+    .call_raw(
+      "uploadGroupFSFile",
+      json!({ "id": "200", "pid": "/uploads", "name": "hello.bin", "file": "base64://AQID" }),
+    )
+    .await
+    .unwrap();
+  assert_eq!(up["file_id"], "up-1");
+
+  let sent_file = api
+    .call_raw(
+      "_sendFile",
+      json!({
+        "scene": "group",
+        "id": "200",
+        "pid": "/uploads",
+        "data": { "type": "file", "name": "hello.bin", "data": "binary", "binary": "AQID" }
+      }),
+    )
+    .await
+    .unwrap();
+  assert_eq!(
+    sent_file,
+    json!(encode_file_id(FileScene::Group, "up-1", Some(200)))
+  );
+}

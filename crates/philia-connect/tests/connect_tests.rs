@@ -1054,3 +1054,223 @@ async fn test_http_async_202_polling_and_shared_inflight_and_ttl() {
 
   server.stop().await;
 }
+
+#[test]
+fn test_msgpack_raw_bin_and_non_string_map_keys_decode_compat() {
+  // Construct a MsgPack map matching TS @msgpack/msgpack output where Buffer/Uint8Array
+  // is encoded as MsgPack bin and integer map keys may appear.
+  let mut buf = Vec::new();
+  // fixmap with 4 entries: { "id": "b1", "code": 0, "name": "upload", "data": { "bin": <raw bin>, 7: "seven" } }
+  buf.push(0x84);
+  rmp_serde::encode::write(&mut buf, "id").unwrap();
+  rmp_serde::encode::write(&mut buf, "b1").unwrap();
+  rmp_serde::encode::write(&mut buf, "code").unwrap();
+  rmp_serde::encode::write(&mut buf, &0u8).unwrap();
+  rmp_serde::encode::write(&mut buf, "name").unwrap();
+  rmp_serde::encode::write(&mut buf, "upload").unwrap();
+  rmp_serde::encode::write(&mut buf, "data").unwrap();
+  // inner fixmap with 2 entries
+  buf.push(0x82);
+  rmp_serde::encode::write(&mut buf, "bin").unwrap();
+  // MsgPack bin8 (0xc4), length 4, payload [0xDE, 0xAD, 0xBE, 0xEF]
+  buf.extend_from_slice(&[0xc4, 4, 0xDE, 0xAD, 0xBE, 0xEF]);
+  // numeric key 7 -> "seven"
+  buf.push(0x07);
+  rmp_serde::encode::write(&mut buf, "seven").unwrap();
+
+  let enc = Encoder::new(Codec::MsgPack, Transform::None);
+  let frame: Frame = enc.decode(&buf).expect("MsgPack raw bin frame decode");
+  match frame {
+    Frame::Request { id, name, data } => {
+      assert_eq!(id, "b1");
+      assert_eq!(name, "upload");
+      let d = data.expect("data present");
+      assert_eq!(d["bin"], json!("base64://3q2+7w=="));
+      assert_eq!(d["7"], json!("seven"));
+    }
+    other => panic!("expected Request frame, got {other:?}"),
+  }
+}
+
+#[test]
+fn test_error_frame_lenient_deserialization() {
+  // Missing name/message and non-string error object from third-party JS peers
+  let raw = json!({
+    "id": "e1",
+    "code": 3,
+    "data": {
+      "error": { "errno": -2, "code": "ENOENT" }
+    }
+  });
+  let frame: Frame = serde_json::from_value(raw).expect("lenient error frame");
+  match frame {
+    Frame::Error { id, data } => {
+      assert_eq!(id, "e1");
+      assert_eq!(data.name, "Error");
+      assert_eq!(data.message, "");
+      assert!(data.error.as_deref().unwrap_or("").contains("ENOENT"));
+    }
+    other => panic!("expected Error frame, got {other:?}"),
+  }
+}
+
+#[tokio::test]
+async fn test_default_async_ack_and_idle_heartbeat_and_lifecycle_callbacks() {
+  let connected_count = Arc::new(AtomicUsize::new(0));
+  let closed_count = Arc::new(AtomicUsize::new(0));
+
+  let srv_handle = HandleMap::new();
+  srv_handle.set("slowOp", |_params, _ep| async move {
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    Ok(json!("completed"))
+  });
+
+  let srv_opts = ConnectOptions::default();
+  let server = SocketServer::new(srv_handle, srv_opts, Some(16));
+  server.listen("tcp://127.0.0.1:0").await.unwrap();
+  let addr = server.local_addr().unwrap();
+
+  let cc = Arc::clone(&connected_count);
+  let cl = Arc::clone(&closed_count);
+  let cli_opts = ConnectOptions::default()
+    .with_timeout(TimeoutConfig {
+      send: Duration::from_millis(120),
+      // Set wait shorter than slowOp (260ms) so request ONLY succeeds if server emits
+      // default 200ms Frame::Async (code: 2) before wait expires!
+      wait: Duration::from_millis(235),
+      idle: Duration::from_millis(80),
+      retry: 1,
+    })
+    .with_on_connected(move || {
+      cc.fetch_add(1, Ordering::SeqCst);
+    })
+    .with_on_closed(move || {
+      cl.fetch_add(1, Ordering::SeqCst);
+    });
+
+  let cli_handle = HandleMap::new();
+  let heartbeats_seen = Arc::new(AtomicUsize::new(0));
+  let hb = Arc::clone(&heartbeats_seen);
+  cli_handle.set("heartbeat", move |_p, _ep| {
+    hb.fetch_add(1, Ordering::SeqCst);
+    async move { Ok(Value::Null) }
+  });
+
+  let client = SocketClient::new(cli_handle, cli_opts);
+  client.connect(&format!("tcp://{addr}")).await.unwrap();
+  assert_eq!(connected_count.load(Ordering::SeqCst), 1);
+
+  // Verify default 200ms Async ACK extends client deadline past 235ms wait window.
+  let res = client.request_raw("slowOp", Value::Null).await.unwrap();
+  assert_eq!(res, json!("completed"));
+
+  // Allow idle timer (80ms) to fire at least one heartbeat without dropping connection.
+  tokio::time::sleep(Duration::from_millis(140)).await;
+  assert!(client.is_open());
+
+  client.close().await;
+  wait_until(Duration::from_millis(500), || {
+    closed_count.load(Ordering::SeqCst) >= 1
+  })
+  .await;
+  server.close().await;
+}
+
+#[tokio::test]
+async fn test_local_ipc_resolution_and_abstract_uds_roundtrip() {
+  let tmp = std::env::temp_dir().join(format!("philia-ipc-{}", philia_util::new_ulid()));
+  let nested = tmp.join("Project/App/Bot");
+  let impl_dir = tmp.join("Project/Impl/Mock");
+  std::fs::create_dir_all(&nested).unwrap();
+  std::fs::create_dir_all(&impl_dir).unwrap();
+
+  let server_target = impl_dir.join("Philia").to_string_lossy().into_owned();
+  let client_rel_target = nested
+    .join("../../Impl/Mock/Philia")
+    .to_string_lossy()
+    .into_owned();
+
+  let srv_handle = HandleMap::new();
+  srv_handle.set("ping", |_p, _ep| async move { Ok(json!("ipc-pong")) });
+  let server = SocketServer::new(srv_handle, ConnectOptions::default(), Some(8));
+  server.listen(&server_target).await.unwrap();
+
+  let client = SocketClient::new(HandleMap::new(), ConnectOptions::default());
+  // Relative `..` segments normalize lexically to the exact same abstract/filesystem IPC address.
+  client.connect(&client_rel_target).await.unwrap();
+  assert_eq!(
+    client.request_raw("ping", Value::Null).await.unwrap(),
+    json!("ipc-pong")
+  );
+
+  client.close().await;
+  server.close().await;
+
+  #[cfg(unix)]
+  {
+    let short_sock = format!(
+      "unix:///tmp/ph-unix-{}.sock",
+      &philia_util::new_ulid()[16..]
+    );
+    let fs_handle = HandleMap::new();
+    fs_handle.set("ping", |_p, _ep| async move { Ok(json!("unix-fs-pong")) });
+    let fs_srv = SocketServer::new(fs_handle, ConnectOptions::default(), Some(4));
+    fs_srv.listen(&short_sock).await.unwrap();
+    let fs_cli = SocketClient::new(HandleMap::new(), ConnectOptions::default());
+    fs_cli.connect(&short_sock).await.unwrap();
+    assert_eq!(
+      fs_cli.request_raw("ping", Value::Null).await.unwrap(),
+      json!("unix-fs-pong")
+    );
+    fs_cli.close().await;
+    fs_srv.close().await;
+  }
+
+  let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_http_bearer_auth_base_path_and_null_get_requests() {
+  let seen_methods = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+  let handle = HandleMap::new();
+  handle.set("getVersion", |_params, _ep| async move {
+    Ok(json!({ "version": "1.0.0" }))
+  });
+  handle.set("echoObj", |params, _ep| async move { Ok(params) });
+  let _ = seen_methods;
+
+  let server = HttpRpcServer::from_defaults(handle)
+    .with_path(Some("/philia/rpc".to_string()))
+    .with_access_token(Some("secret-token-123".to_string()));
+  let addr = server.start("127.0.0.1:0").await.unwrap();
+  let base_url = format!("http://{addr}/philia/rpc");
+
+  // Missing token -> 401 Unauthorized
+  let unauth = HttpRpcClient::new(&base_url);
+  let err = unauth
+    .request_raw("getVersion", Value::Null)
+    .await
+    .unwrap_err();
+  assert!(err.name == "UnauthorizedError" || err.message.contains("Unauthorized"));
+
+  // Wrong token -> 401 Unauthorized
+  let wrong = HttpRpcClient::new(&base_url).with_access_token(Some("wrong".to_string()));
+  assert!(wrong.request_raw("getVersion", Value::Null).await.is_err());
+
+  // Valid Bearer token -> 200 OK for both GET (Value::Null) and POST (object)
+  let authed =
+    HttpRpcClient::new(&base_url).with_access_token(Some("secret-token-123".to_string()));
+  assert_eq!(
+    authed.request_raw("getVersion", Value::Null).await.unwrap(),
+    json!({ "version": "1.0.0" })
+  );
+  assert_eq!(
+    authed
+      .request_raw("echoObj", json!({ "k": "v" }))
+      .await
+      .unwrap(),
+    json!({ "k": "v" })
+  );
+
+  server.stop().await;
+}

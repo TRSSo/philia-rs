@@ -1,10 +1,12 @@
+use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use philia_util::{PhiliaError, Result, new_ulid};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
-use crate::encoder::EncodersConfig;
+use crate::encoder::{EncodersConfig, FlexibleValue};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -12,6 +14,8 @@ pub const STATUS_REQUEST: u8 = 0;
 pub const STATUS_RESPONSE: u8 = 1;
 pub const STATUS_ASYNC: u8 = 2;
 pub const STATUS_ERROR: u8 = 3;
+
+pub type LifecycleCallback = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MetaInfo {
@@ -66,12 +70,27 @@ impl Default for TimeoutConfig {
   }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ConnectOptions {
   pub meta: MetaInfo,
   pub timeout: TimeoutConfig,
   pub compress: bool,
   pub emit_async_ack: bool,
+  pub on_connected: Option<LifecycleCallback>,
+  pub on_closed: Option<LifecycleCallback>,
+}
+
+impl fmt::Debug for ConnectOptions {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("ConnectOptions")
+      .field("meta", &self.meta)
+      .field("timeout", &self.timeout)
+      .field("compress", &self.compress)
+      .field("emit_async_ack", &self.emit_async_ack)
+      .field("on_connected", &self.on_connected.is_some())
+      .field("on_closed", &self.on_closed.is_some())
+      .finish()
+  }
 }
 
 impl Default for ConnectOptions {
@@ -81,6 +100,8 @@ impl Default for ConnectOptions {
       timeout: TimeoutConfig::default(),
       compress: false,
       emit_async_ack: false,
+      on_connected: None,
+      on_closed: None,
     }
   }
 }
@@ -108,13 +129,53 @@ impl ConnectOptions {
     self.emit_async_ack = emit;
     self
   }
+
+  pub fn with_on_connected<F>(mut self, cb: F) -> Self
+  where
+    F: Fn() + Send + Sync + 'static,
+  {
+    self.on_connected = Some(Arc::new(cb));
+    self
+  }
+
+  pub fn with_on_closed<F>(mut self, cb: F) -> Self
+  where
+    F: Fn() + Send + Sync + 'static,
+  {
+    self.on_closed = Some(Arc::new(cb));
+    self
+  }
+}
+
+fn deserialize_optional_error_detail<'de, D>(
+  deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+  D: Deserializer<'de>,
+{
+  let opt = Option::<FlexibleValue>::deserialize(deserializer)?;
+  Ok(opt.and_then(|v| match v.0 {
+    Value::Null => None,
+    Value::String(s) => Some(s),
+    other => Some(other.to_string()),
+  }))
+}
+
+fn default_error_name() -> String {
+  "Error".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ErrorData {
+  #[serde(default = "default_error_name")]
   pub name: String,
+  #[serde(default)]
   pub message: String,
-  #[serde(skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    deserialize_with = "deserialize_optional_error_detail",
+    skip_serializing_if = "Option::is_none"
+  )]
   pub error: Option<String>,
 }
 
@@ -134,7 +195,12 @@ impl ErrorData {
   }
 
   pub fn to_philia_error(&self) -> PhiliaError {
-    let mut err = PhiliaError::new(&self.name, &self.message);
+    let name = if self.name.is_empty() {
+      "Error"
+    } else {
+      &self.name
+    };
+    let mut err = PhiliaError::new(name, &self.message);
     if let Some(detail) = &self.error {
       err = err.with_detail(Value::String(detail.clone()));
     }
@@ -194,7 +260,7 @@ struct WireFrame {
   #[serde(skip_serializing_if = "Option::is_none")]
   name: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
-  data: Option<Value>,
+  data: Option<FlexibleValue>,
   #[serde(skip_serializing_if = "Option::is_none")]
   time: Option<f64>,
 }
@@ -206,14 +272,14 @@ impl Serialize for Frame {
         id: id.clone(),
         code: STATUS_REQUEST,
         name: Some(name.clone()),
-        data: data.clone(),
+        data: data.clone().map(FlexibleValue),
         time: None,
       },
       Self::Response { id, data } => WireFrame {
         id: id.clone(),
         code: STATUS_RESPONSE,
         name: None,
-        data: data.clone(),
+        data: data.clone().map(FlexibleValue),
         time: None,
       },
       Self::Async { id, time } => WireFrame {
@@ -227,7 +293,9 @@ impl Serialize for Frame {
         id: id.clone(),
         code: STATUS_ERROR,
         name: None,
-        data: Some(serde_json::to_value(data).map_err(serde::ser::Error::custom)?),
+        data: Some(FlexibleValue(
+          serde_json::to_value(data).map_err(serde::ser::Error::custom)?,
+        )),
         time: None,
       },
     };
@@ -238,6 +306,7 @@ impl Serialize for Frame {
 impl<'de> Deserialize<'de> for Frame {
   fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
     let wire = WireFrame::deserialize(deserializer)?;
+    let wire_data = wire.data.map(|v| v.0);
     match wire.code {
       STATUS_REQUEST => {
         let name = wire
@@ -246,22 +315,31 @@ impl<'de> Deserialize<'de> for Frame {
         Ok(Self::Request {
           id: wire.id,
           name,
-          data: wire.data,
+          data: wire_data,
         })
       }
       STATUS_RESPONSE => Ok(Self::Response {
         id: wire.id,
-        data: wire.data,
+        data: wire_data,
       }),
       STATUS_ASYNC => Ok(Self::Async {
         id: wire.id,
         time: wire.time,
       }),
       STATUS_ERROR => {
-        let raw = wire
-          .data
-          .ok_or_else(|| serde::de::Error::missing_field("data"))?;
-        let data: ErrorData = serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
+        let raw = wire_data.unwrap_or_else(|| serde_json::json!({}));
+        let data: ErrorData = match raw {
+          Value::String(msg) => ErrorData {
+            name: "Error".to_string(),
+            message: msg,
+            error: None,
+          },
+          other => serde_json::from_value(other).unwrap_or_else(|e| ErrorData {
+            name: "Error".to_string(),
+            message: format!("Remote RPC error ({e})"),
+            error: None,
+          }),
+        };
         Ok(Self::Error { id: wire.id, data })
       }
       other => Err(serde::de::Error::custom(format!(

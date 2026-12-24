@@ -1,6 +1,6 @@
 use crate::types::{
   EventSubscription, FileSegment, ForwardNode, GroupInfo, GroupMemberInfo, MessageSegment,
-  PhiliaApi, PhiliaEvent, SelfInfo, SendMsgResponse, UserInfo, VersionInfo,
+  PhiliaApi, PhiliaEvent, SelfInfo, SendMsgResponse, UserInfo, VersionInfo, parse_message_segments,
 };
 use async_trait::async_trait;
 use philia_connect::RpcEndpoint;
@@ -294,6 +294,16 @@ impl<E: RpcEndpoint + 'static> PhiliaApi for RpcApiClient<E> {
   }
 }
 
+fn req_id_string(params: &Value, key: &str, method: &str) -> Result<String> {
+  match params.get(key) {
+    Some(Value::String(s)) => Ok(s.clone()),
+    Some(Value::Number(n)) => Ok(n.to_string()),
+    _ => Err(PhiliaError::msg(format!(
+      "{method}: missing string field '{key}'"
+    ))),
+  }
+}
+
 fn req_str<'a>(params: &'a Value, key: &str, method: &str) -> Result<&'a str> {
   params
     .get(key)
@@ -354,93 +364,100 @@ pub async fn dispatch_api_call(api: &dyn PhiliaApi, method: &str, params: Value)
       Ok(Value::Null)
     }
     "getUserInfo" => {
-      let id = req_str(&params, "id", method)?;
+      let id = req_id_string(&params, "id", method)?;
       let refresh = opt_bool(&params, "refresh");
-      to_json(api.get_user_info(id, refresh).await?, method)
+      to_json(api.get_user_info(&id, refresh).await?, method)
     }
     "getGroupInfo" => {
-      let id = req_str(&params, "id", method)?;
+      let id = req_id_string(&params, "id", method)?;
       let refresh = opt_bool(&params, "refresh");
-      to_json(api.get_group_info(id, refresh).await?, method)
+      to_json(api.get_group_info(&id, refresh).await?, method)
     }
     "getGroupMemberInfo" => {
-      let gid = req_str(&params, "id", method)?;
-      let uid = req_str(&params, "uid", method)?;
+      let gid = req_id_string(&params, "id", method)?;
+      let uid = req_id_string(&params, "uid", method)?;
       let refresh = opt_bool(&params, "refresh");
-      to_json(api.get_group_member_info(gid, uid, refresh).await?, method)
+      to_json(
+        api.get_group_member_info(&gid, &uid, refresh).await?,
+        method,
+      )
     }
     "setInfo" => {
       let scene = req_str(&params, "scene", method)?;
-      let id = req_str(&params, "id", method)?;
+      let id = req_id_string(&params, "id", method)?;
       let data = req_field(&params, "data", method)?.clone();
-      api.set_info(scene, id, data).await?;
+      api.set_info(scene, &id, data).await?;
       Ok(Value::Null)
     }
     "setGroupMemberInfo" => {
-      let gid = req_str(&params, "id", method)?;
-      let uid = req_str(&params, "uid", method)?;
+      let gid = req_id_string(&params, "id", method)?;
+      let uid = req_id_string(&params, "uid", method)?;
       let data = req_field(&params, "data", method)?.clone();
-      api.set_group_member_info(gid, uid, data).await?;
+      api.set_group_member_info(&gid, &uid, data).await?;
       Ok(Value::Null)
     }
     "delUser" => {
-      let id = req_str(&params, "id", method)?;
+      let id = req_id_string(&params, "id", method)?;
       let block = opt_bool(&params, "block");
-      api.del_user(id, block).await?;
+      api.del_user(&id, block).await?;
       Ok(Value::Null)
     }
     "delGroup" => {
-      let id = req_str(&params, "id", method)?;
+      let id = req_id_string(&params, "id", method)?;
       let block = opt_bool(&params, "block");
       let dismiss = opt_bool(&params, "dismiss");
-      api.del_group(id, block, dismiss).await?;
+      api.del_group(&id, block, dismiss).await?;
       Ok(Value::Null)
     }
     "delGroupMember" => {
-      let gid = req_str(&params, "id", method)?;
-      let uid = req_str(&params, "uid", method)?;
+      let gid = req_id_string(&params, "id", method)?;
+      let uid = req_id_string(&params, "uid", method)?;
       let block = opt_bool(&params, "block");
-      api.del_group_member(gid, uid, block).await?;
+      api.del_group_member(&gid, &uid, block).await?;
       Ok(Value::Null)
     }
     "sendMsg" => {
       let scene = req_str(&params, "scene", method)?;
-      let id = req_str(&params, "id", method)?;
-      let data: Vec<MessageSegment> = parse_field(&params, "data", method)?;
-      to_json(api.send_msg(scene, id, data).await?, method)
+      let id = req_id_string(&params, "id", method)?;
+      let raw_data = req_field(&params, "data", method)?;
+      let data = parse_message_segments(raw_data)
+        .map_err(|e| PhiliaError::msg(format!("{method}: invalid field 'data': {e}")))?;
+      to_json(api.send_msg(scene, &id, data).await?, method)
     }
     "sendMultiMsg" => {
       let scene = req_str(&params, "scene", method)?;
-      let id = req_str(&params, "id", method)?;
+      let id = req_id_string(&params, "id", method)?;
       let data: Vec<ForwardNode> = parse_field(&params, "data", method)?;
-      to_json(api.send_multi_msg(scene, id, data).await?, method)
+      to_json(api.send_multi_msg(scene, &id, data).await?, method)
     }
     "getMsg" => {
-      let id = req_str(&params, "id", method)?;
-      to_json(api.get_msg(id).await?, method)
+      let id = req_id_string(&params, "id", method)?;
+      to_json(api.get_msg(&id).await?, method)
     }
     "delMsg" => {
-      let id = req_str(&params, "id", method)?;
-      api.del_msg(id).await?;
+      let id = req_id_string(&params, "id", method)?;
+      api.del_msg(&id).await?;
       Ok(Value::Null)
     }
     "sendMsgForward" => {
       let scene = req_str(&params, "scene", method)?;
-      let id = req_str(&params, "id", method)?;
-      let mid = req_str(&params, "mid", method)?;
-      to_json(api.send_msg_forward(scene, id, mid).await?, method)
+      let id = req_id_string(&params, "id", method)?;
+      let mid = req_id_string(&params, "mid", method)?;
+      to_json(api.send_msg_forward(scene, &id, &mid).await?, method)
     }
     "getFile" => {
-      let id = req_str(&params, "id", method)?;
-      to_json(api.get_file(id).await?, method)
+      let id = req_id_string(&params, "id", method)?;
+      to_json(api.get_file(&id).await?, method)
     }
     "getChatHistory" => {
       let history_type = req_str(&params, "type", method)?;
-      let id = req_str(&params, "id", method)?;
+      let id = req_id_string(&params, "id", method)?;
       let count = opt_usize(&params, "count");
       let newer = opt_bool(&params, "newer");
       to_json(
-        api.get_chat_history(history_type, id, count, newer).await?,
+        api
+          .get_chat_history(history_type, &id, count, newer)
+          .await?,
         method,
       )
     }
@@ -461,14 +478,14 @@ pub async fn dispatch_api_call(api: &dyn PhiliaApi, method: &str, params: Value)
       method,
     ),
     "getGroupMemberList" => {
-      let gid = req_str(&params, "id", method)?;
+      let gid = req_id_string(&params, "id", method)?;
       let refresh = opt_bool(&params, "refresh");
-      to_json(api.get_group_member_list(gid, refresh).await?, method)
+      to_json(api.get_group_member_list(&gid, refresh).await?, method)
     }
     "getGroupMemberArray" => {
-      let gid = req_str(&params, "id", method)?;
+      let gid = req_id_string(&params, "id", method)?;
       let refresh = opt_bool(&params, "refresh");
-      to_json(api.get_group_member_array(gid, refresh).await?, method)
+      to_json(api.get_group_member_array(&gid, refresh).await?, method)
     }
     "getRequestArray" => {
       let scene = opt_str(&params, "scene");
@@ -476,11 +493,11 @@ pub async fn dispatch_api_call(api: &dyn PhiliaApi, method: &str, params: Value)
       to_json(api.get_request_array(scene, count).await?, method)
     }
     "setRequest" => {
-      let id = req_str(&params, "id", method)?;
+      let id = req_id_string(&params, "id", method)?;
       let result = req_bool(&params, "result", method)?;
       let reason = opt_str(&params, "reason");
       let block = opt_bool(&params, "block");
-      api.set_request(id, result, reason, block).await?;
+      api.set_request(&id, result, reason, block).await?;
       Ok(Value::Null)
     }
     "uploadCacheFile" => {

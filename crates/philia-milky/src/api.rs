@@ -1194,16 +1194,44 @@ impl<T: MilkyTransport + 'static> PhiliaApi for MilkyApiConverter<T> {
             .await
         }
       }
+      "_sendFile" => {
+        let scene = params
+          .get("scene")
+          .and_then(Value::as_str)
+          .unwrap_or("group");
+        let id = param_str(&params, "id");
+        let file_val = params
+          .get("data")
+          .cloned()
+          .ok_or_else(|| PhiliaError::msg("missing data for _sendFile"))?;
+        let file: FileSegment = serde_json::from_value(file_val)
+          .map_err(|e| PhiliaError::msg(format!("invalid file segment: {e}")))?;
+        let fid = self.send_file_internal(scene, &id, &file).await?;
+        Ok(Value::String(fid))
+      }
       "setReaction" | "delReaction" => {
         let is_add = method == "setReaction";
-        let msg_id = params.get("id").and_then(Value::as_str).unwrap_or("");
-        let (_, peer_id, message_seq) = decode_message_id(msg_id)?;
-        let reaction_type = params.get("type").and_then(Value::as_str).unwrap_or("face");
-        let face_id = params
-          .get("reaction")
-          .or_else(|| params.get("face_id"))
+        let raw_id = param_str(&params, "id");
+        let raw_gid = param_opt_str(&params, "gid");
+        let target_kind = params.get("type").and_then(Value::as_str);
+        let (peer_id, message_seq) = if let Some(seq) = params.get("seq").and_then(Value::as_u64)
+          && (raw_gid.is_some() || matches!(target_kind, Some("group" | "user")))
+        {
+          let gid_str = raw_gid.as_deref().unwrap_or(raw_id.as_str());
+          (parse_u64(gid_str)? as u32, seq as u32)
+        } else {
+          let (_, pid, seq) = decode_message_id(&raw_id)?;
+          (pid, seq)
+        };
+        let reaction_type = params
+          .get("etype")
           .and_then(Value::as_str)
-          .unwrap_or("");
+          .or_else(|| target_kind.filter(|k| !matches!(*k, "message" | "group" | "user")))
+          .unwrap_or("face");
+        let face_id = param_opt_str(&params, "eid")
+          .or_else(|| param_opt_str(&params, "reaction"))
+          .or_else(|| param_opt_str(&params, "face_id"))
+          .unwrap_or_default();
         self
           .transport
           .request(
@@ -1219,8 +1247,12 @@ impl<T: MilkyTransport + 'static> PhiliaApi for MilkyApiConverter<T> {
           .await
       }
       "sendUserLike" => {
-        let user_id = parse_u64(params.get("id").and_then(Value::as_str).unwrap_or(""))?;
-        let count = params.get("count").and_then(Value::as_u64).unwrap_or(1);
+        let user_id = parse_u64(&param_str(&params, "id"))?;
+        let count = params
+          .get("times")
+          .or_else(|| params.get("count"))
+          .and_then(Value::as_u64)
+          .unwrap_or(1);
         self
           .transport
           .request(
@@ -1230,14 +1262,18 @@ impl<T: MilkyTransport + 'static> PhiliaApi for MilkyApiConverter<T> {
           .await
       }
       "getForwardMsg" => {
-        let id = params.get("id").and_then(Value::as_str).unwrap_or("");
-        let nodes = self.get_forward_msg(id).await?;
+        let id = param_str(&params, "id");
+        let nodes = self.get_forward_msg(&id).await?;
         serde_json::to_value(nodes)
           .map_err(|e| PhiliaError::msg(format!("failed to serialize forward nodes: {e}")))
       }
       "getGroupFSDir" => {
-        let group_id = parse_u64(params.get("id").and_then(Value::as_str).unwrap_or(""))?;
-        let parent_folder_id = params.get("dir").and_then(Value::as_str).unwrap_or("/");
+        let group_id = parse_u64(&param_str(&params, "id"))?;
+        let parent_folder_id = params
+          .get("pid")
+          .or_else(|| params.get("dir"))
+          .and_then(Value::as_str)
+          .unwrap_or("/");
         self
           .transport
           .request(
@@ -1247,7 +1283,7 @@ impl<T: MilkyTransport + 'static> PhiliaApi for MilkyApiConverter<T> {
           .await
       }
       "addGroupFSDir" => {
-        let group_id = parse_u64(params.get("id").and_then(Value::as_str).unwrap_or(""))?;
+        let group_id = parse_u64(&param_str(&params, "id"))?;
         let folder_name = params.get("name").and_then(Value::as_str).unwrap_or("");
         self
           .transport
@@ -1258,7 +1294,7 @@ impl<T: MilkyTransport + 'static> PhiliaApi for MilkyApiConverter<T> {
           .await
       }
       "delGroupFSFile" => {
-        let group_id = parse_u64(params.get("id").and_then(Value::as_str).unwrap_or(""))?;
+        let group_id = parse_u64(&param_str(&params, "id"))?;
         let file_id = params.get("fid").and_then(Value::as_str).unwrap_or("");
         self
           .transport
@@ -1269,9 +1305,13 @@ impl<T: MilkyTransport + 'static> PhiliaApi for MilkyApiConverter<T> {
           .await
       }
       "renameGroupFSFile" => {
-        let group_id = parse_u64(params.get("id").and_then(Value::as_str).unwrap_or(""))?;
+        let group_id = parse_u64(&param_str(&params, "id"))?;
         let file_id = params.get("fid").and_then(Value::as_str).unwrap_or("");
-        let parent_folder_id = params.get("dir").and_then(Value::as_str).unwrap_or("/");
+        let parent_folder_id = params
+          .get("pid")
+          .or_else(|| params.get("dir"))
+          .and_then(Value::as_str)
+          .unwrap_or("/");
         let new_file_name = params.get("name").and_then(Value::as_str).unwrap_or("");
         self
           .transport
@@ -1287,10 +1327,25 @@ impl<T: MilkyTransport + 'static> PhiliaApi for MilkyApiConverter<T> {
           .await
       }
       "moveGroupFSFile" => {
-        let group_id = parse_u64(params.get("id").and_then(Value::as_str).unwrap_or(""))?;
+        let group_id = parse_u64(&param_str(&params, "id"))?;
         let file_id = params.get("fid").and_then(Value::as_str).unwrap_or("");
-        let parent_folder_id = params.get("from").and_then(Value::as_str).unwrap_or("/");
-        let target_folder_id = params.get("to").and_then(Value::as_str).unwrap_or("/");
+        let (parent_folder_id, target_folder_id) =
+          if let Some(tid) = params.get("tid").and_then(Value::as_str) {
+            let pid = params
+              .get("pid")
+              .or_else(|| params.get("from"))
+              .and_then(Value::as_str)
+              .unwrap_or("/");
+            (pid, tid)
+          } else {
+            let from = params.get("from").and_then(Value::as_str).unwrap_or("/");
+            let to = params
+              .get("to")
+              .or_else(|| params.get("pid"))
+              .and_then(Value::as_str)
+              .unwrap_or("/");
+            (from, to)
+          };
         self
           .transport
           .request(
@@ -1305,15 +1360,51 @@ impl<T: MilkyTransport + 'static> PhiliaApi for MilkyApiConverter<T> {
           .await
       }
       "uploadGroupFSFile" => {
-        let group_id = parse_u64(params.get("id").and_then(Value::as_str).unwrap_or(""))?;
-        let parent_folder_id = params.get("dir").and_then(Value::as_str).unwrap_or("/");
-        let file_val = params
-          .get("data")
-          .cloned()
-          .ok_or_else(|| PhiliaError::msg("missing data for uploadGroupFSFile"))?;
-        let file: FileSegment = serde_json::from_value(file_val)
-          .map_err(|e| PhiliaError::msg(format!("invalid file segment: {e}")))?;
-        let file_uri = self.get_file_uri(&file).await?;
+        let group_id = parse_u64(&param_str(&params, "id"))?;
+        let parent_folder_id = params
+          .get("pid")
+          .or_else(|| params.get("dir"))
+          .and_then(Value::as_str)
+          .unwrap_or("/");
+        let (file_uri, file_name) = if let Some(file_val) = params.get("data") {
+          let file: FileSegment = serde_json::from_value(file_val.clone())
+            .map_err(|e| PhiliaError::msg(format!("invalid file segment: {e}")))?;
+          let uri = self.get_file_uri(&file).await?;
+          let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or(file.name);
+          (uri, name)
+        } else if let Some(file_str) = params.get("file").and_then(Value::as_str) {
+          let uri = if file_str.starts_with("http://")
+            || file_str.starts_with("https://")
+            || file_str.starts_with("file://")
+            || file_str.starts_with("base64://")
+          {
+            file_str.to_string()
+          } else {
+            format!("file://{file_str}")
+          };
+          let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+              std::path::Path::new(file_str)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file")
+                .to_string()
+            });
+          (uri, name)
+        } else {
+          return Err(PhiliaError::msg(
+            "missing file or data for uploadGroupFSFile",
+          ));
+        };
         self
           .transport
           .request(
@@ -1322,7 +1413,7 @@ impl<T: MilkyTransport + 'static> PhiliaApi for MilkyApiConverter<T> {
                 "group_id": group_id,
                 "parent_folder_id": parent_folder_id,
                 "file_uri": file_uri,
-                "file_name": file.name,
+                "file_name": file_name,
             }),
           )
           .await
@@ -1369,4 +1460,16 @@ fn now_unix_secs() -> i64 {
     .duration_since(UNIX_EPOCH)
     .map(|d| d.as_secs() as i64)
     .unwrap_or(0)
+}
+
+fn param_opt_str(params: &Value, key: &str) -> Option<String> {
+  match params.get(key) {
+    Some(Value::String(s)) => Some(s.clone()),
+    Some(Value::Number(n)) => Some(n.to_string()),
+    _ => None,
+  }
+}
+
+fn param_str(params: &Value, key: &str) -> String {
+  param_opt_str(params, key).unwrap_or_default()
 }

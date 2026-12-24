@@ -38,6 +38,9 @@ impl WsServer {
     if opts.meta.name == "Client" {
       opts.meta.name = "Server".to_string();
     }
+    if opts.emit_async_ack {
+      handle.set_always_ack(true);
+    }
     Self {
       handle: Arc::new(handle),
       opts,
@@ -169,7 +172,7 @@ impl WsServer {
                         let mut st = state_c.lock().expect("ws server state poisoned");
                         st.handshaking.remove(&conn_id);
                         return;
-                    }
+                    };
 
                     let (tx, rx) = mpsc::unbounded_channel();
                     let session = RpcSession::new(
@@ -182,6 +185,7 @@ impl WsServer {
                     );
                     let state_rm = Arc::clone(&state_c);
                     let active_rm = Arc::clone(&active_c);
+                    let user_closed = opts_c.on_closed.clone();
                     let io = spawn_ws_io(
                         Arc::clone(&session),
                         ws,
@@ -192,12 +196,21 @@ impl WsServer {
                             if st.clients.remove(&conn_id).is_some() {
                                 active_rm.fetch_sub(1, Ordering::SeqCst);
                             }
+                            drop(st);
+                            if let Some(cb) = user_closed {
+                                cb();
+                            }
                         })),
                     );
-                    let mut st = state_c.lock().expect("ws server state poisoned");
-                    st.handshaking.remove(&conn_id);
-                    st.clients.insert(conn_id, (session, io));
-                    active_c.fetch_add(1, Ordering::SeqCst);
+                    {
+                        let mut st = state_c.lock().expect("ws server state poisoned");
+                        st.handshaking.remove(&conn_id);
+                        st.clients.insert(conn_id, (session, io));
+                        active_c.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if let Some(cb) = &opts_c.on_connected {
+                        cb();
+                    }
                 });
                 state.lock().expect("ws server state poisoned").handshaking.insert(conn_id, hs_task);
             }

@@ -25,18 +25,25 @@ pub const MSGPACK_MIME: &str = "application/vnd.msgpack";
 pub const JSON_MIME: &str = "application/json";
 pub const ACCEPT_ENCODING_VALUE: &str = "zstd, gzip";
 
-fn uses_msgpack(headers: &HeaderMap) -> bool {
+fn header_is_msgpack(headers: &HeaderMap, name: header::HeaderName) -> bool {
   headers
-    .get(header::CONTENT_TYPE)
+    .get(name)
     .and_then(|v| v.to_str().ok())
     .map(|s| {
-      s.split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .eq_ignore_ascii_case(MSGPACK_MIME)
+      s.split(',').any(|part| {
+        part
+          .split(';')
+          .next()
+          .unwrap_or("")
+          .trim()
+          .eq_ignore_ascii_case(MSGPACK_MIME)
+      })
     })
     .unwrap_or(false)
+}
+
+fn uses_msgpack(headers: &HeaderMap) -> bool {
+  header_is_msgpack(headers, header::CONTENT_TYPE) || header_is_msgpack(headers, header::ACCEPT)
 }
 
 fn pick_response_encoding(headers: &HeaderMap) -> Option<String> {
@@ -61,12 +68,23 @@ fn pick_response_encoding(headers: &HeaderMap) -> Option<String> {
   candidates.into_iter().find(|c| is_supported_compression(c))
 }
 
-fn parse_query_params(query: Option<&str>) -> (Option<String>, bool) {
+struct ParsedQuery {
+  id: Option<String>,
+  is_async: bool,
+  access_token: Option<String>,
+}
+
+fn parse_query_params(query: Option<&str>) -> ParsedQuery {
   let Some(q) = query else {
-    return (None, false);
+    return ParsedQuery {
+      id: None,
+      is_async: false,
+      access_token: None,
+    };
   };
   let mut id = None;
   let mut is_async = false;
+  let mut access_token = None;
   for pair in q.split('&') {
     if pair.is_empty() {
       continue;
@@ -75,13 +93,52 @@ fn parse_query_params(query: Option<&str>) -> (Option<String>, bool) {
       Some((k, v)) => (k, Some(v)),
       None => (pair, None),
     };
-    if key == "async" {
-      is_async = true;
-    } else if key == "id" {
-      id = val.map(ToOwned::to_owned);
+    match key {
+      "async" => is_async = true,
+      "id" => id = val.map(ToOwned::to_owned),
+      "access_token" => access_token = val.map(ToOwned::to_owned),
+      _ => {}
     }
   }
-  (id, is_async)
+  ParsedQuery {
+    id,
+    is_async,
+    access_token,
+  }
+}
+
+fn normalize_base_path(path: Option<&str>) -> Option<String> {
+  let trimmed = path?.trim().trim_matches('/');
+  if trimmed.is_empty() {
+    None
+  } else {
+    Some(format!("/{trimmed}"))
+  }
+}
+
+fn check_authorized(
+  expected: Option<&str>,
+  headers: &HeaderMap,
+  query_token: Option<&str>,
+) -> bool {
+  let Some(expected) = expected.filter(|s| !s.is_empty()) else {
+    return true;
+  };
+  if let Some(auth) = headers
+    .get(header::AUTHORIZATION)
+    .and_then(|v| v.to_str().ok())
+  {
+    let trimmed = auth.trim();
+    let token = trimmed
+      .strip_prefix("Bearer ")
+      .or_else(|| trimmed.strip_prefix("bearer "))
+      .map(str::trim)
+      .unwrap_or(trimmed);
+    if token == expected {
+      return true;
+    }
+  }
+  query_token.is_some_and(|t| t == expected)
 }
 
 #[derive(Clone)]
@@ -104,6 +161,8 @@ struct PendingEntry {
 struct HttpServerState {
   handle: Arc<HandleMap>,
   idle_ttl: Duration,
+  base_path: Option<String>,
+  access_token: Option<String>,
   results: Mutex<HashMap<String, CachedEntry>>,
   pending: Mutex<HashMap<String, Arc<Mutex<PendingEntry>>>>,
 }
@@ -223,8 +282,31 @@ async fn handle_http_rpc(
   headers: HeaderMap,
   body: Bytes,
 ) -> Response {
-  let rpc_method = uri.path().trim_start_matches('/').to_string();
-  let (req_id, is_async) = parse_query_params(uri.query());
+  let query = parse_query_params(uri.query());
+  if !check_authorized(
+    state.access_token.as_deref(),
+    &headers,
+    query.access_token.as_deref(),
+  ) {
+    let unauthorized = serde_json::json!({
+      "name": "UnauthorizedError",
+      "message": "Unauthorized"
+    });
+    return build_response(StatusCode::UNAUTHORIZED, &headers, Some(&unauthorized));
+  }
+
+  let raw_path = uri.path();
+  let stripped_path = if let Some(prefix) = state.base_path.as_deref() {
+    match raw_path.strip_prefix(prefix) {
+      Some(rest) if rest.is_empty() || rest.starts_with('/') => rest,
+      _ => return build_response(StatusCode::NOT_FOUND, &headers, None),
+    }
+  } else {
+    raw_path
+  };
+  let rpc_method = stripped_path.trim_start_matches('/').to_string();
+  let req_id = query.id;
+  let is_async = query.is_async;
 
   let params = if method == Method::POST {
     let mut raw = body.to_vec();
@@ -240,7 +322,7 @@ async fn handle_http_rpc(
         }
       }
     }
-    let codec = if uses_msgpack(&headers) {
+    let codec = if header_is_msgpack(&headers, header::CONTENT_TYPE) {
       Codec::MsgPack
     } else {
       Codec::Json
@@ -248,7 +330,7 @@ async fn handle_http_rpc(
     if raw.is_empty() {
       Value::Null
     } else {
-      match codec.decode::<Value>(&raw) {
+      match codec.decode_flexible_value(&raw) {
         Ok(val) => val,
         Err(err) => {
           debug!(%err, "HTTP request decode failed");
@@ -374,10 +456,13 @@ async fn handle_http_rpc(
 }
 
 /// HTTP RPC server built on `axum` supporting JSON, MsgPack, gzip, zstd,
-/// `202 Accepted` async polling, shared in-flight execution by `id`, and idle cache expiry.
+/// optional path prefix & Bearer `access_token`, `202 Accepted` async polling,
+/// shared in-flight execution by `id`, and idle cache expiry.
 pub struct HttpRpcServer {
   handle: Arc<HandleMap>,
   idle_ttl: Duration,
+  base_path: Option<String>,
+  access_token: Option<String>,
   shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
   task: Mutex<Option<JoinHandle<()>>>,
   local_addr: Mutex<Option<SocketAddr>>,
@@ -388,6 +473,8 @@ impl HttpRpcServer {
     Self {
       handle: Arc::new(handle),
       idle_ttl,
+      base_path: None,
+      access_token: None,
       shutdown_tx: Mutex::new(None),
       task: Mutex::new(None),
       local_addr: Mutex::new(None),
@@ -396,6 +483,17 @@ impl HttpRpcServer {
 
   pub fn from_defaults(handle: HandleMap) -> Self {
     Self::new(handle, Duration::from_secs(300))
+  }
+
+  pub fn with_path(mut self, path: Option<impl Into<String>>) -> Self {
+    let raw = path.map(Into::into);
+    self.base_path = normalize_base_path(raw.as_deref());
+    self
+  }
+
+  pub fn with_access_token(mut self, token: Option<impl Into<String>>) -> Self {
+    self.access_token = token.map(Into::into).filter(|s| !s.is_empty());
+    self
   }
 
   pub fn local_addr(&self) -> Option<SocketAddr> {
@@ -414,6 +512,8 @@ impl HttpRpcServer {
     let state = Arc::new(HttpServerState {
       handle: Arc::clone(&self.handle),
       idle_ttl: self.idle_ttl,
+      base_path: self.base_path.clone(),
+      access_token: self.access_token.clone(),
       results: Mutex::new(HashMap::new()),
       pending: Mutex::new(HashMap::new()),
     });
@@ -461,6 +561,7 @@ pub struct HttpRpcClient {
   client: reqwest::Client,
   use_msgpack: bool,
   compress: Option<String>,
+  access_token: Option<String>,
   use_async_polling: bool,
   poll_interval: Duration,
 }
@@ -473,6 +574,7 @@ impl HttpRpcClient {
       client: reqwest::Client::new(),
       use_msgpack: false,
       compress: None,
+      access_token: None,
       use_async_polling: false,
       poll_interval: Duration::from_millis(50),
     }
@@ -485,6 +587,11 @@ impl HttpRpcClient {
 
   pub fn with_compress(mut self, encoding: Option<impl Into<String>>) -> Self {
     self.compress = encoding.map(Into::into);
+    self
+  }
+
+  pub fn with_access_token(mut self, token: Option<impl Into<String>>) -> Self {
+    self.access_token = token.map(Into::into).filter(|s| !s.is_empty());
     self
   }
 
@@ -515,21 +622,47 @@ impl HttpRpcClient {
       JSON_MIME
     };
 
-    let mut body = codec.encode(&params)?;
-    if let Some(enc) = &self.compress {
-      body = compress_by_name(enc, &body)?;
-    }
+    let has_body = !params.is_null();
+    let encoded_body = if has_body {
+      let mut body = codec.encode(&params)?;
+      if let Some(enc) = &self.compress {
+        body = compress_by_name(enc, &body)?;
+      }
+      Some(body)
+    } else {
+      None
+    };
 
+    let mut attempt: usize = 0;
     loop {
-      let mut req = self
-        .client
-        .post(&url)
-        .header(reqwest::header::CONTENT_TYPE, mime)
-        .body(body.clone());
+      let use_post = attempt == 0 && encoded_body.is_some();
+      attempt += 1;
+
+      let mut req = if use_post {
+        let mut r = self
+          .client
+          .post(&url)
+          .header(reqwest::header::CONTENT_TYPE, mime)
+          .body(encoded_body.clone().unwrap_or_default());
+        if let Some(enc) = &self.compress {
+          r = r.header(reqwest::header::CONTENT_ENCODING, enc.as_str());
+        }
+        r
+      } else {
+        let mut r = self.client.get(&url);
+        if self.use_msgpack {
+          r = r
+            .header(reqwest::header::CONTENT_TYPE, MSGPACK_MIME)
+            .header(reqwest::header::ACCEPT, MSGPACK_MIME);
+        }
+        r
+      };
 
       if let Some(enc) = &self.compress {
-        req = req.header(reqwest::header::CONTENT_ENCODING, enc.as_str());
         req = req.header(reqwest::header::ACCEPT_ENCODING, enc.as_str());
+      }
+      if let Some(token) = &self.access_token {
+        req = req.bearer_auth(token);
       }
 
       let resp = req
@@ -558,6 +691,9 @@ impl HttpRpcClient {
             "NotFoundError",
             format!("Handler {method} not found"),
           ));
+        }
+        if status == StatusCode::UNAUTHORIZED {
+          return Err(PhiliaError::new("UnauthorizedError", "Unauthorized"));
         }
         return Err(PhiliaError::new(
           "HttpError",
@@ -590,12 +726,17 @@ impl HttpRpcClient {
         Codec::Json
       };
 
-      let value: Value = resp_codec.decode(&decoded_bytes)?;
+      let value: Value = resp_codec.decode_flexible_value(&decoded_bytes)?;
       if status.is_success() {
         return Ok(value);
       }
-      if let Ok(err_data) = serde_json::from_value::<ErrorData>(value.clone()) {
+      if let Ok(err_data) = serde_json::from_value::<ErrorData>(value.clone())
+        && (!err_data.name.is_empty() || !err_data.message.is_empty())
+      {
         return Err(err_data.to_philia_error());
+      }
+      if status == StatusCode::UNAUTHORIZED {
+        return Err(PhiliaError::new("UnauthorizedError", "Unauthorized"));
       }
       return Err(PhiliaError::new(
         "HttpError",

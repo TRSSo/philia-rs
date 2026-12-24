@@ -6,12 +6,13 @@ use philia_connect::RpcEndpoint;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-use crate::config::LoggerLevel;
+use crate::config::{LoggerLevel, serialize_logger_level_u8};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LoggerEvent {
   pub name: String,
   pub time: i64,
+  #[serde(serialize_with = "serialize_logger_level_u8")]
   pub level: LoggerLevel,
   pub data: Vec<String>,
 }

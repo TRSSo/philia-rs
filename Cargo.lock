@@ -879,6 +879,7 @@ version = "0.0.1"
 dependencies = [
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "crc32fast",
  "flate2",

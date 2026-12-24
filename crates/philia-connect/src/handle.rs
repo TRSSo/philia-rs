@@ -10,6 +10,10 @@ use serde_json::Value;
 use crate::RpcEndpoint;
 use crate::protocol::{ErrorData, Frame};
 
+/// Default threshold after which an in-flight RPC handler emits an `Async` (`code: 2`) ACK
+/// so callers do not hit their 5s `timeout.send` deadline or block queued requests.
+pub const DEFAULT_ASYNC_THRESHOLD: Duration = Duration::from_millis(200);
+
 pub type HandlerFn =
   Arc<dyn Fn(Value, Arc<dyn RpcEndpoint>) -> BoxFuture<'static, Result<Value>> + Send + Sync>;
 
@@ -72,7 +76,7 @@ impl HandleMap {
       inner: Arc::new(RwLock::new(HandleMapInner {
         handlers,
         default_handler: builtin_default_handler(),
-        async_threshold: None,
+        async_threshold: Some(DEFAULT_ASYNC_THRESHOLD),
         async_ack_time: None,
         always_ack: false,
       })),

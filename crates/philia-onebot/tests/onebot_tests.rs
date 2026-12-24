@@ -1219,3 +1219,69 @@ async fn app_action_send_msg_infers_scene() {
   assert_eq!(r2.retcode, 0);
   assert_eq!(mock.last_call().unwrap().1["scene"], "user");
 }
+
+#[tokio::test]
+async fn canonical_philia_notice_scenes_and_impl_extend_api_compat() {
+  // 1. Canonical Milky/Philia notice scene names convert cleanly to OneBotv11 events
+  let essence_ev: PhiliaEvent = serde_json::from_value(json!({
+    "platform": "Milky",
+    "id": "m-99",
+    "time": 1700000100,
+    "type": "notice",
+    "scene": "group_essence_message_add",
+    "user": { "id": "20002", "name": "Alice" },
+    "group": { "id": "30003", "name": "Dev" }
+  }))
+  .unwrap();
+  let ob_essence = philia_to_ob11_event(10001, &essence_ev).unwrap();
+  assert_eq!(ob_essence["notice_type"], "essence");
+  assert_eq!(ob_essence["sub_type"], "add");
+
+  let react_ev: PhiliaEvent = serde_json::from_value(json!({
+    "platform": "Milky",
+    "id": "4242",
+    "time": 1700000101,
+    "type": "notice",
+    "scene": "group_message_reaction_del",
+    "user": { "id": "20002", "name": "Alice" },
+    "group": { "id": "30003", "name": "Dev" },
+    "data": { "id": "128077", "count": 0, "type": "emoji" }
+  }))
+  .unwrap();
+  let ob_react = philia_to_ob11_event(10001, &react_ev).unwrap();
+  assert_eq!(ob_react["notice_type"], "group_msg_emoji_like");
+  assert_eq!(ob_react["is_add"], false);
+
+  // 2. OneBotImplApi::call_raw translates Philia ExtendAPI names (`sendUserLike`, `setReaction`, `sendPoke`)
+  let transport = Arc::new(MockTransport::new());
+  transport.set_response("send_like", json!({}));
+  transport.set_response("set_msg_emoji_like", json!({}));
+  transport.set_response("group_poke", json!({}));
+
+  let impl_api = OneBotImplApi::new(transport.clone());
+  impl_api
+    .call_raw("sendUserLike", json!({ "id": "20002", "times": 3 }))
+    .await
+    .unwrap();
+  impl_api
+    .call_raw("setReaction", json!({ "id": "4242", "eid": "128077" }))
+    .await
+    .unwrap();
+  impl_api
+    .call_raw(
+      "sendPoke",
+      json!({ "scene": "group", "id": "30003", "tid": "20002" }),
+    )
+    .await
+    .unwrap();
+
+  let calls = transport.calls.lock().unwrap().clone();
+  assert_eq!(calls[0].0, "send_like");
+  assert_eq!(calls[0].1["times"], 3);
+  assert_eq!(calls[1].0, "set_msg_emoji_like");
+  assert_eq!(calls[1].1["emoji_id"], "128077");
+  assert_eq!(calls[1].1["set"], true);
+  assert_eq!(calls[2].0, "group_poke");
+  assert_eq!(calls[2].1["group_id"], 30003);
+  assert_eq!(calls[2].1["user_id"], 20002);
+}

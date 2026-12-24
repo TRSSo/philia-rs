@@ -5,6 +5,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use philia_util::{PhiliaError, Result};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
@@ -23,7 +24,109 @@ struct ServerState {
   clients: HashMap<u64, (Arc<RpcSession>, JoinHandle<()>)>,
 }
 
-/// Socket RPC server supporting TCP IPv4/IPv6 and Unix Domain Sockets.
+fn accept_stream_session<R, W>(
+  reader: R,
+  writer: W,
+  state: &Arc<Mutex<ServerState>>,
+  handle: &Arc<HandleMap>,
+  opts: &ConnectOptions,
+  limit: Option<usize>,
+  active_count: &Arc<AtomicU64>,
+) where
+  R: AsyncRead + Unpin + Send + 'static,
+  W: AsyncWrite + Unpin + Send + 'static,
+{
+  let conn_id = {
+    let mut st = state.lock().expect("server state poisoned");
+    let id = st.next_conn_id;
+    st.next_conn_id += 1;
+    id
+  };
+
+  let state_c = Arc::clone(state);
+  let handle_c = Arc::clone(handle);
+  let opts_c = opts.clone();
+  let active_c = Arc::clone(active_count);
+  let hs_task = tokio::spawn(async move {
+    let mut reader = reader;
+    let mut writer = writer;
+    let mut decoder = FrameDecoder::new();
+    let hs = perform_socket_handshake(
+      &mut reader,
+      &mut writer,
+      &mut decoder,
+      &opts_c.meta,
+      opts_c.timeout.send,
+    )
+    .await;
+    let (remote_meta, encoder) = match hs {
+      Ok(v) => v,
+      Err(err) => {
+        debug!(%err, "socket handshake failed");
+        let mut st = state_c.lock().expect("server state poisoned");
+        st.handshaking.remove(&conn_id);
+        return;
+      }
+    };
+
+    if let Some(max) = limit
+      && active_c.load(Ordering::SeqCst) as usize >= max
+    {
+      let mut st = state_c.lock().expect("server state poisoned");
+      st.handshaking.remove(&conn_id);
+      return;
+    }
+
+    let (tx, rx) = mpsc::unbounded_channel();
+    let session = RpcSession::new(
+      opts_c.meta.clone(),
+      Some(remote_meta),
+      encoder,
+      opts_c.timeout.clone(),
+      handle_c,
+      tx,
+    );
+    let state_rm = Arc::clone(&state_c);
+    let active_rm = Arc::clone(&active_c);
+    let user_closed = opts_c.on_closed.clone();
+    let io = spawn_socket_io(
+      Arc::clone(&session),
+      reader,
+      writer,
+      decoder,
+      rx,
+      Some(Box::new(move || {
+        let mut st = state_rm.lock().expect("server state poisoned");
+        if st.clients.remove(&conn_id).is_some() {
+          active_rm.fetch_sub(1, Ordering::SeqCst);
+        }
+        drop(st);
+        if let Some(cb) = user_closed {
+          cb();
+        }
+      })),
+    );
+
+    {
+      let mut st = state_c.lock().expect("server state poisoned");
+      st.handshaking.remove(&conn_id);
+      st.clients.insert(conn_id, (session, io));
+      active_c.fetch_add(1, Ordering::SeqCst);
+    }
+    if let Some(cb) = &opts_c.on_connected {
+      cb();
+    }
+  });
+
+  state
+    .lock()
+    .expect("server state poisoned")
+    .handshaking
+    .insert(conn_id, hs_task);
+}
+
+/// Socket RPC server supporting TCP IPv4/IPv6, Unix Domain Sockets (abstract on Linux),
+/// and Windows Named Pipes.
 pub struct SocketServer {
   handle: Arc<HandleMap>,
   opts: ConnectOptions,
@@ -39,6 +142,9 @@ impl SocketServer {
   pub fn new(handle: HandleMap, mut opts: ConnectOptions, limit: Option<usize>) -> Self {
     if opts.meta.name == "Client" {
       opts.meta.name = "Server".to_string();
+    }
+    if opts.emit_async_ack {
+      handle.set_always_ack(true);
     }
     Self {
       handle: Arc::new(handle),
@@ -141,79 +247,16 @@ impl SocketServer {
                       drop(stream);
                       continue;
                   }
-
-                  let conn_id = {
-                      let mut st = state.lock().expect("server state poisoned");
-                      let id = st.next_conn_id;
-                      st.next_conn_id += 1;
-                      id
-                  };
-
-                  let state_c = Arc::clone(&state);
-                  let handle_c = Arc::clone(&handle);
-                  let opts_c = opts.clone();
-                  let active_c = Arc::clone(&active_count);
-                  let hs_task = tokio::spawn(async move {
-                      let (mut reader, mut writer) = stream.into_split();
-                      let mut decoder = FrameDecoder::new();
-                      let hs = perform_socket_handshake(
-                          &mut reader,
-                          &mut writer,
-                          &mut decoder,
-                          &opts_c.meta,
-                          opts_c.timeout.send,
-                      )
-                      .await;
-                      let (remote_meta, encoder) = match hs {
-                          Ok(v) => v,
-                          Err(err) => {
-                              debug!(%peer, %err, "socket handshake failed");
-                              let mut st = state_c.lock().expect("server state poisoned");
-                              st.handshaking.remove(&conn_id);
-                              return;
-                          }
-                      };
-
-                      if let Some(max) = limit
-                          && active_c.load(Ordering::SeqCst) as usize >= max
-                      {
-                          let mut st = state_c.lock().expect("server state poisoned");
-                          st.handshaking.remove(&conn_id);
-                          return;
-                      }
-
-                      let (tx, rx) = mpsc::unbounded_channel();
-                      let session = RpcSession::new(
-                          opts_c.meta.clone(),
-                          Some(remote_meta),
-                          encoder,
-                          opts_c.timeout.clone(),
-                          handle_c,
-                          tx,
-                      );
-                      let state_rm = Arc::clone(&state_c);
-                      let active_rm = Arc::clone(&active_c);
-                      let io = spawn_socket_io(
-                          Arc::clone(&session),
-                          reader,
-                          writer,
-                          decoder,
-                          rx,
-                          Some(Box::new(move || {
-                              let mut st = state_rm.lock().expect("server state poisoned");
-                              if st.clients.remove(&conn_id).is_some() {
-                                  active_rm.fetch_sub(1, Ordering::SeqCst);
-                              }
-                          })),
-                      );
-
-                      let mut st = state_c.lock().expect("server state poisoned");
-                      st.handshaking.remove(&conn_id);
-                      st.clients.insert(conn_id, (session, io));
-                      active_c.fetch_add(1, Ordering::SeqCst);
-                  });
-
-                  state.lock().expect("server state poisoned").handshaking.insert(conn_id, hs_task);
+                  let (reader, writer) = stream.into_split();
+                  accept_stream_session(
+                      reader,
+                      writer,
+                      &state,
+                      &handle,
+                      &opts,
+                      limit,
+                      &active_count,
+                  );
               }
           }
         }
@@ -221,9 +264,102 @@ impl SocketServer {
       *self.accept_task.lock().expect("accept task poisoned") = Some(task);
       Ok(())
     } else {
-      #[cfg(unix)]
+      #[cfg(target_os = "linux")]
+      {
+        let explicit_fs = path.starts_with("unix://");
+        let socket_path = crate::socket::address::resolve_unix_socket_path(path);
+        let listener = if explicit_fs {
+          if let Some(parent) = socket_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+          }
+          let _ = std::fs::remove_file(&socket_path);
+          let l = tokio::net::UnixListener::bind(&socket_path).map_err(|e| {
+            PhiliaError::new(
+              "BindError",
+              format!("Unix bind {} failed: {e}", socket_path.display()),
+            )
+          })?;
+          info!(path = %socket_path.display(), "unix filesystem socket server listening");
+          l
+        } else {
+          let abstract_addr = crate::socket::address::make_linux_abstract_addr(&socket_path)?;
+          let std_listener =
+            std::os::unix::net::UnixListener::bind_addr(&abstract_addr).map_err(|e| {
+              PhiliaError::new(
+                "BindError",
+                format!(
+                  "Linux abstract Unix bind \\0{} failed: {e}",
+                  socket_path.display()
+                ),
+              )
+            })?;
+          std_listener.set_nonblocking(true).map_err(|e| {
+            PhiliaError::new(
+              "BindError",
+              format!("Unix set_nonblocking {} failed: {e}", socket_path.display()),
+            )
+          })?;
+          let l = tokio::net::UnixListener::from_std(std_listener).map_err(|e| {
+            PhiliaError::new(
+              "BindError",
+              format!("Unix from_std {} failed: {e}", socket_path.display()),
+            )
+          })?;
+          info!(path = %socket_path.display(), "linux abstract unix socket server listening");
+          l
+        };
+
+        let state = Arc::clone(&self.state);
+        let handle = Arc::clone(&self.handle);
+        let opts = self.opts.clone();
+        let limit = self.limit;
+        let shutdown = Arc::clone(&self.shutdown);
+        let active_count = Arc::clone(&self.active_count);
+
+        let task = tokio::spawn(async move {
+          loop {
+            tokio::select! {
+                () = shutdown.notified() => break,
+                accept_res = listener.accept() => {
+                    let (stream, _peer) = match accept_res {
+                        Ok(v) => v,
+                        Err(err) => {
+                            warn!(%err, "unix socket accept error");
+                            continue;
+                        }
+                    };
+                    if let Some(max) = limit
+                        && active_count.load(Ordering::SeqCst) as usize >= max
+                    {
+                        drop(stream);
+                        continue;
+                    }
+                    let (reader, writer) = stream.into_split();
+                    accept_stream_session(
+                        reader,
+                        writer,
+                        &state,
+                        &handle,
+                        &opts,
+                        limit,
+                        &active_count,
+                    );
+                }
+            }
+          }
+          if explicit_fs {
+            let _ = std::fs::remove_file(&socket_path);
+          }
+        });
+        *self.accept_task.lock().expect("accept task poisoned") = Some(task);
+        Ok(())
+      }
+      #[cfg(all(unix, not(target_os = "linux")))]
       {
         let socket_path = crate::socket::address::resolve_unix_socket_path(path);
+        if let Some(parent) = socket_path.parent() {
+          let _ = std::fs::create_dir_all(parent);
+        }
         let _ = std::fs::remove_file(&socket_path);
         let listener = tokio::net::UnixListener::bind(&socket_path).map_err(|e| {
           PhiliaError::new(
@@ -258,68 +394,16 @@ impl SocketServer {
                         drop(stream);
                         continue;
                     }
-
-                    let conn_id = {
-                        let mut st = state.lock().expect("server state poisoned");
-                        let id = st.next_conn_id;
-                        st.next_conn_id += 1;
-                        id
-                    };
-
-                    let state_c = Arc::clone(&state);
-                    let handle_c = Arc::clone(&handle);
-                    let opts_c = opts.clone();
-                    let active_c = Arc::clone(&active_count);
-                    let hs_task = tokio::spawn(async move {
-                        let (mut reader, mut writer) = stream.into_split();
-                        let mut decoder = FrameDecoder::new();
-                        let hs = perform_socket_handshake(
-                            &mut reader,
-                            &mut writer,
-                            &mut decoder,
-                            &opts_c.meta,
-                            opts_c.timeout.send,
-                        )
-                        .await;
-                        let (remote_meta, encoder) = match hs {
-                            Ok(v) => v,
-                            Err(err) => {
-                                debug!(%err, "unix handshake failed");
-                                let mut st = state_c.lock().expect("server state poisoned");
-                                st.handshaking.remove(&conn_id);
-                                return;
-                            }
-                        };
-                        let (tx, rx) = mpsc::unbounded_channel();
-                        let session = RpcSession::new(
-                            opts_c.meta.clone(),
-                            Some(remote_meta),
-                            encoder,
-                            opts_c.timeout.clone(),
-                            handle_c,
-                            tx,
-                        );
-                        let state_rm = Arc::clone(&state_c);
-                        let active_rm = Arc::clone(&active_c);
-                        let io = spawn_socket_io(
-                            Arc::clone(&session),
-                            reader,
-                            writer,
-                            decoder,
-                            rx,
-                            Some(Box::new(move || {
-                                let mut st = state_rm.lock().expect("server state poisoned");
-                                if st.clients.remove(&conn_id).is_some() {
-                                    active_rm.fetch_sub(1, Ordering::SeqCst);
-                                }
-                            })),
-                        );
-                        let mut st = state_c.lock().expect("server state poisoned");
-                        st.handshaking.remove(&conn_id);
-                        st.clients.insert(conn_id, (session, io));
-                        active_c.fetch_add(1, Ordering::SeqCst);
-                    });
-                    state.lock().expect("server state poisoned").handshaking.insert(conn_id, hs_task);
+                    let (reader, writer) = stream.into_split();
+                    accept_stream_session(
+                        reader,
+                        writer,
+                        &state,
+                        &handle,
+                        &opts,
+                        limit,
+                        &active_count,
+                    );
                 }
             }
           }
@@ -328,11 +412,73 @@ impl SocketServer {
         *self.accept_task.lock().expect("accept task poisoned") = Some(task);
         Ok(())
       }
-      #[cfg(not(unix))]
+      #[cfg(windows)]
+      {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        let pipe_path = crate::socket::address::resolve_windows_pipe_path(path);
+        let mut server = ServerOptions::new()
+          .first_pipe_instance(true)
+          .create(&pipe_path)
+          .map_err(|e| {
+            PhiliaError::new(
+              "BindError",
+              format!("Named pipe bind {pipe_path} failed: {e}"),
+            )
+          })?;
+        info!(path = %pipe_path, "windows named pipe server listening");
+
+        let state = Arc::clone(&self.state);
+        let handle = Arc::clone(&self.handle);
+        let opts = self.opts.clone();
+        let limit = self.limit;
+        let shutdown = Arc::clone(&self.shutdown);
+        let active_count = Arc::clone(&self.active_count);
+
+        let task = tokio::spawn(async move {
+          loop {
+            tokio::select! {
+                () = shutdown.notified() => break,
+                connect_res = server.connect() => {
+                    if let Err(err) = connect_res {
+                        warn!(%err, "named pipe accept error");
+                        continue;
+                    }
+                    let next = match ServerOptions::new().create(&pipe_path) {
+                        Ok(n) => n,
+                        Err(err) => {
+                            warn!(%err, "failed to create next named pipe instance");
+                            break;
+                        }
+                    };
+                    let connected = std::mem::replace(&mut server, next);
+                    if let Some(max) = limit
+                        && active_count.load(Ordering::SeqCst) as usize >= max
+                    {
+                        drop(connected);
+                        continue;
+                    }
+                    let (reader, writer) = tokio::io::split(connected);
+                    accept_stream_session(
+                        reader,
+                        writer,
+                        &state,
+                        &handle,
+                        &opts,
+                        limit,
+                        &active_count,
+                    );
+                }
+            }
+          }
+        });
+        *self.accept_task.lock().expect("accept task poisoned") = Some(task);
+        Ok(())
+      }
+      #[cfg(not(any(unix, windows)))]
       {
         Err(PhiliaError::new(
           "BindError",
-          "Unix domain sockets are not supported on this platform",
+          "Local IPC sockets are not supported on this platform",
         ))
       }
     }

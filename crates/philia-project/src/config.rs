@@ -1,10 +1,16 @@
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use philia_connect::{
+  ConnectOptions, MetaInfo, TimeoutConfig, parse_tcp_address,
+  socket::address::normalize_lexical_path,
+};
 use philia_util::{PhiliaError, Result, new_ulid};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Default)]
 #[repr(u8)]
 pub enum LoggerLevel {
   ALL = 0,
@@ -17,6 +23,84 @@ pub enum LoggerLevel {
   FATAL = 6,
   MARK = 7,
   OFF = 8,
+}
+
+impl LoggerLevel {
+  pub const fn as_u8(self) -> u8 {
+    self as u8
+  }
+
+  pub const fn from_u8(v: u8) -> Option<Self> {
+    match v {
+      0 => Some(Self::ALL),
+      1 => Some(Self::TRACE),
+      2 => Some(Self::DEBUG),
+      3 => Some(Self::INFO),
+      4 => Some(Self::WARN),
+      5 => Some(Self::ERROR),
+      6 => Some(Self::FATAL),
+      7 => Some(Self::MARK),
+      8 => Some(Self::OFF),
+      _ => None,
+    }
+  }
+
+  pub const fn as_str(self) -> &'static str {
+    match self {
+      Self::ALL => "ALL",
+      Self::TRACE => "TRACE",
+      Self::DEBUG => "DEBUG",
+      Self::INFO => "INFO",
+      Self::WARN => "WARN",
+      Self::ERROR => "ERROR",
+      Self::FATAL => "FATAL",
+      Self::MARK => "MARK",
+      Self::OFF => "OFF",
+    }
+  }
+
+  pub fn parse_str(s: &str) -> Option<Self> {
+    match s.trim().to_ascii_uppercase().as_str() {
+      "ALL" => Some(Self::ALL),
+      "TRACE" => Some(Self::TRACE),
+      "DEBUG" => Some(Self::DEBUG),
+      "INFO" => Some(Self::INFO),
+      "WARN" | "WARNING" => Some(Self::WARN),
+      "ERROR" => Some(Self::ERROR),
+      "FATAL" => Some(Self::FATAL),
+      "MARK" => Some(Self::MARK),
+      "OFF" => Some(Self::OFF),
+      other => other.parse::<u8>().ok().and_then(Self::from_u8),
+    }
+  }
+}
+
+pub fn serialize_logger_level_u8<S: Serializer>(
+  level: &LoggerLevel,
+  serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+  serializer.serialize_u8(level.as_u8())
+}
+
+impl<'de> Deserialize<'de> for LoggerLevel {
+  fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+    let val = Value::deserialize(deserializer)?;
+    match val {
+      Value::Number(n) => {
+        let code = n
+          .as_u64()
+          .and_then(|u| u8::try_from(u).ok())
+          .and_then(Self::from_u8)
+          .ok_or_else(|| serde::de::Error::custom(format!("invalid LoggerLevel number: {n}")))?;
+        Ok(code)
+      }
+      Value::String(s) => Self::parse_str(&s)
+        .ok_or_else(|| serde::de::Error::custom(format!("invalid LoggerLevel string: {s}"))),
+      other => Err(serde::de::Error::custom(format!(
+        "expected LoggerLevel string or integer 0..=8, got {other}"
+      ))),
+    }
+  }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -110,6 +194,7 @@ impl PhiliaRpcConfig {
               ));
             }
           }
+          Some(PhiliaRpcPath::Single(s)) if !s.trim().is_empty() => {}
           _ => {
             return Err(PhiliaError::new(
               "TypeError",
@@ -121,6 +206,7 @@ impl PhiliaRpcConfig {
           if let Some(ref p) = self.path {
             match p {
               PhiliaRpcPath::Single(s) if !s.trim().is_empty() => {}
+              PhiliaRpcPath::Port(port) if *port >= 1 => {}
               _ => {
                 return Err(PhiliaError::new(
                   "TypeError",
@@ -145,6 +231,7 @@ impl PhiliaRpcConfig {
               ));
             }
           }
+          Some(PhiliaRpcPath::Single(s)) if is_ws_url(s.trim()) => {}
           _ => {
             return Err(PhiliaError::new(
               "TypeError",
@@ -154,6 +241,7 @@ impl PhiliaRpcConfig {
         },
         PhiliaRpcRole::Server => match &self.path {
           Some(PhiliaRpcPath::Port(port)) if *port >= 1 => {}
+          Some(PhiliaRpcPath::Single(s)) if parse_host_port_addr(s).is_ok() => {}
           _ => {
             return Err(PhiliaError::new(
               "TypeError",
@@ -176,6 +264,7 @@ impl PhiliaRpcConfig {
               ));
             }
           }
+          Some(PhiliaRpcPath::Single(s)) if is_http_url(s.trim()) => {}
           _ => {
             return Err(PhiliaError::new(
               "TypeError",
@@ -185,6 +274,7 @@ impl PhiliaRpcConfig {
         },
         PhiliaRpcRole::Server => match &self.path {
           Some(PhiliaRpcPath::Port(port)) if *port >= 1 => {}
+          Some(PhiliaRpcPath::Single(s)) if parse_host_port_addr(s).is_ok() => {}
           _ => {
             return Err(PhiliaError::new(
               "TypeError",
@@ -204,6 +294,238 @@ impl PhiliaRpcConfig {
     }
     Ok(())
   }
+
+  /// Build [`ConnectOptions`] and optional server connection `limit` from `self.opts`.
+  pub fn parse_connect_options(&self, default_compress: bool) -> (ConnectOptions, Option<usize>) {
+    let mut opts = ConnectOptions::default().with_compress(default_compress);
+    opts.meta.name = self.name.clone();
+    let mut limit = None;
+
+    if let Some(Value::Object(map)) = &self.opts {
+      if let Some(compress) = map.get("compress").and_then(Value::as_bool) {
+        opts = opts.with_compress(compress);
+      }
+      if let Some(ack) = map.get("emit_async_ack").and_then(Value::as_bool) {
+        opts = opts.with_emit_async_ack(ack);
+      }
+      if let Some(lim) = map.get("limit").and_then(Value::as_u64) {
+        limit = usize::try_from(lim).ok().filter(|v| *v > 0);
+      }
+      if let Some(Value::Object(tmap)) = map.get("timeout") {
+        let mut tc = TimeoutConfig::default();
+        if let Some(ms) = tmap.get("send").and_then(Value::as_u64) {
+          tc.send = Duration::from_millis(ms);
+        }
+        if let Some(ms) = tmap.get("wait").and_then(Value::as_u64) {
+          tc.wait = Duration::from_millis(ms);
+        }
+        if let Some(ms) = tmap.get("idle").and_then(Value::as_u64) {
+          tc.idle = Duration::from_millis(ms);
+        }
+        if let Some(retry) = tmap.get("retry").and_then(Value::as_u64) {
+          tc.retry = retry as usize;
+        }
+        opts = opts.with_timeout(tc);
+      }
+      if let Some(Value::Object(mmap)) = map.get("meta") {
+        let mut meta: MetaInfo = opts.meta.clone();
+        if let Some(id) = mmap.get("id").and_then(Value::as_str)
+          && !id.is_empty()
+        {
+          meta.id = id.to_string();
+        }
+        if let Some(name) = mmap.get("name").and_then(Value::as_str)
+          && !name.is_empty()
+        {
+          meta.name = name.to_string();
+        }
+        if let Some(ver) = mmap.get("version").and_then(Value::as_u64) {
+          meta.version = ver as u32;
+        }
+        if let Some(enc) = mmap.get("encode").and_then(Value::as_array) {
+          let v: Vec<String> = enc
+            .iter()
+            .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+            .collect();
+          if !v.is_empty() {
+            meta.encode = v;
+          }
+        }
+        if let Some(ver) = mmap.get("verify").and_then(Value::as_array) {
+          let v: Vec<String> = ver
+            .iter()
+            .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+            .collect();
+          if !v.is_empty() {
+            meta.verify = v;
+          }
+        }
+        opts = opts.with_meta(meta);
+      }
+    }
+
+    (opts, limit)
+  }
+
+  /// Resolve a Socket Server listen address, defaulting omitted `path` to `<base_dir>/<name>`
+  /// (matching TypeScript `Philia` `Project/{Impl|App}/<project>/<philia.name>`).
+  pub fn resolve_server_socket_path(&self, base_dir: Option<&Path>) -> Result<String> {
+    match &self.path {
+      Some(PhiliaRpcPath::Port(p)) => Ok(format!("tcp://127.0.0.1:{p}")),
+      Some(PhiliaRpcPath::Single(raw)) => Ok(resolve_local_socket_target(raw, base_dir)),
+      None => Ok(resolve_local_socket_target(&self.name, base_dir)),
+      _ => Err(PhiliaError::msg("invalid Socket server path")),
+    }
+  }
+
+  /// Resolve Socket Client target addresses, supporting `tcp://`, `file://`, relative paths,
+  /// and TypeScript `Philia` project shorthands (`Impl/<project>` or `App/<project>`).
+  pub fn resolve_client_socket_paths(&self, base_dir: Option<&Path>) -> Result<Vec<String>> {
+    let raw_list = match &self.path {
+      Some(PhiliaRpcPath::List(list)) if !list.is_empty() => list.clone(),
+      Some(PhiliaRpcPath::Single(s)) if !s.trim().is_empty() => vec![s.clone()],
+      _ => return Err(PhiliaError::msg("missing Socket client target")),
+    };
+    Ok(
+      raw_list
+        .iter()
+        .map(|raw| resolve_client_socket_entry(raw, &self.name, base_dir))
+        .collect(),
+    )
+  }
+}
+
+/// Resolve a local Socket address against `base_dir` (when relative) with lexical normalization.
+pub fn resolve_local_socket_target(raw: &str, base_dir: Option<&Path>) -> String {
+  let trimmed = raw.trim();
+  if trimmed.starts_with("tcp://") || trimmed.starts_with('\0') {
+    return trimmed.to_string();
+  }
+  let is_explicit_unix = trimmed.starts_with("unix://");
+  let unprefixed = if let Some(rest) = trimmed.strip_prefix("unix://") {
+    PathBuf::from(rest)
+  } else if trimmed.starts_with("file://") {
+    philia_util::file_uri_to_path(trimmed)
+  } else {
+    PathBuf::from(trimmed)
+  };
+
+  let abs = if unprefixed.is_absolute() {
+    unprefixed
+  } else if let Some(base) = base_dir {
+    if base.is_absolute() {
+      base.join(unprefixed)
+    } else {
+      std::env::current_dir()
+        .unwrap_or_default()
+        .join(base)
+        .join(unprefixed)
+    }
+  } else {
+    std::env::current_dir().unwrap_or_default().join(unprefixed)
+  };
+  let norm = normalize_lexical_path(&abs).to_string_lossy().into_owned();
+  if is_explicit_unix {
+    format!("unix://{norm}")
+  } else {
+    norm
+  }
+}
+
+/// Resolve a client Socket entry, handling TypeScript `Impl/<name>` / `App/<name>` project
+/// references (`<ProjectRoot>/{Impl|App}/<name>/<rpc_name>`) in addition to `tcp://` and `file://`.
+pub fn resolve_client_socket_entry(raw: &str, rpc_name: &str, base_dir: Option<&Path>) -> String {
+  let trimmed = raw.trim();
+  if trimmed.starts_with("tcp://") || trimmed.starts_with('\0') {
+    return trimmed.to_string();
+  }
+  if trimmed.starts_with("file://") || trimmed.starts_with("unix://") {
+    return resolve_local_socket_target(trimmed, base_dir);
+  }
+  if let Some((kind_dir, proj_name)) = trimmed.split_once('/')
+    && matches!(kind_dir, "Impl" | "App")
+    && !proj_name.is_empty()
+    && !proj_name.contains('/')
+    && let Some(project_root) = find_project_root(base_dir)
+  {
+    let candidate = project_root.join(kind_dir).join(proj_name).join(rpc_name);
+    return normalize_lexical_path(&candidate)
+      .to_string_lossy()
+      .into_owned();
+  }
+  resolve_local_socket_target(trimmed, base_dir)
+}
+
+fn find_project_root(base_dir: Option<&Path>) -> Option<PathBuf> {
+  let cwd = std::env::current_dir().unwrap_or_default();
+  if let Some(base) = base_dir {
+    let abs_base = if base.is_absolute() {
+      base.to_path_buf()
+    } else {
+      cwd.join(base)
+    };
+    let norm = normalize_lexical_path(&abs_base);
+    // If base_dir is `<root>/Project/{App|Impl}/<name>`, parent is `{App|Impl}` and grandparent is `<root>/Project`.
+    if let Some(kind_parent) = norm.parent()
+      && matches!(
+        kind_parent.file_name().and_then(|s| s.to_str()),
+        Some("App" | "Impl")
+      )
+      && let Some(project_root) = kind_parent.parent()
+    {
+      return Some(project_root.to_path_buf());
+    }
+    if norm.join("Project").is_dir() {
+      return Some(norm.join("Project"));
+    }
+    if norm.join("Impl").is_dir() || norm.join("App").is_dir() {
+      return Some(norm);
+    }
+  }
+  if cwd.join("Project").is_dir() {
+    return Some(cwd.join("Project"));
+  }
+  if cwd.join("Impl").is_dir() || cwd.join("App").is_dir() {
+    return Some(cwd);
+  }
+  None
+}
+
+pub fn parse_host_port_addr(s: &str) -> Result<SocketAddr> {
+  let trimmed = s.trim();
+  if let Ok(port) = trimmed.parse::<u16>() {
+    if port == 0 {
+      return Err(PhiliaError::new("TypeError", "port must be in 1..=65535"));
+    }
+    return format!("127.0.0.1:{port}")
+      .parse()
+      .map_err(|e| PhiliaError::new("TypeError", format!("invalid port: {e}")));
+  }
+  if trimmed.starts_with("tcp://") {
+    let (host, port) = parse_tcp_address(trimmed)?;
+    if port == 0 {
+      return Err(PhiliaError::new("TypeError", "port must be in 1..=65535"));
+    }
+    let bind_host = if host.is_empty() { "0.0.0.0" } else { &host };
+    let formatted = if bind_host.contains(':') && !bind_host.starts_with('[') {
+      format!("[{bind_host}]:{port}")
+    } else {
+      format!("{bind_host}:{port}")
+    };
+    return formatted
+      .parse()
+      .map_err(|e| PhiliaError::new("TypeError", format!("invalid bind address: {e}")));
+  }
+  let addr: SocketAddr = trimmed.parse().map_err(|e| {
+    PhiliaError::new(
+      "TypeError",
+      format!("invalid socket address '{trimmed}': {e}"),
+    )
+  })?;
+  if addr.port() == 0 {
+    return Err(PhiliaError::new("TypeError", "port must be in 1..=65535"));
+  }
+  Ok(addr)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -274,13 +596,28 @@ impl OneBotv11ServerConfig {
           "OneBotv11 ws server path must be a non-empty string",
         )),
       },
-      OneBotv11ServerType::WsReverse => match &self.path {
-        ServerPath::Port(port) if *port >= 1 => Ok(()),
-        _ => Err(PhiliaError::new(
+      OneBotv11ServerType::WsReverse => {
+        let _ = self.ws_reverse_bind_addr()?;
+        Ok(())
+      }
+    }
+  }
+
+  pub fn ws_reverse_bind_addr(&self) -> Result<SocketAddr> {
+    match &self.path {
+      ServerPath::Port(port) if *port >= 1 => format!("127.0.0.1:{port}")
+        .parse()
+        .map_err(|e| PhiliaError::new("TypeError", format!("invalid port: {e}"))),
+      ServerPath::Url(s) => parse_host_port_addr(s).map_err(|_| {
+        PhiliaError::new(
           "TypeError",
-          "OneBotv11 ws-reverse port must be in 1..=65535",
-        )),
-      },
+          "OneBotv11 ws-reverse port must be in 1..=65535 or tcp://host:port",
+        )
+      }),
+      _ => Err(PhiliaError::new(
+        "TypeError",
+        "OneBotv11 ws-reverse port must be in 1..=65535",
+      )),
     }
   }
 }
@@ -290,6 +627,8 @@ pub struct OneBotv11ImplConfig {
   pub id: String,
   pub name: String,
   pub server: OneBotv11ServerConfig,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub access_token: Option<String>,
   pub philia: PhiliaRpcConfig,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub logger: Option<LoggerConfig>,
@@ -313,6 +652,8 @@ pub struct OneBotv11AppConfig {
   pub id: String,
   pub name: String,
   pub server: OneBotv11ServerConfig,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub access_token: Option<String>,
   pub philia: PhiliaRpcConfig,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub logger: Option<LoggerConfig>,
@@ -331,7 +672,32 @@ impl OneBotv11AppConfig {
   }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MilkyServerField {
+  Url(String),
+  Object {
+    url: String,
+    #[serde(default)]
+    access_token: Option<String>,
+  },
+}
+
+#[derive(Deserialize)]
+struct RawMilkyImplConfig {
+  id: String,
+  name: String,
+  server: MilkyServerField,
+  #[serde(default)]
+  access_token: Option<String>,
+  philia: PhiliaRpcConfig,
+  #[serde(default)]
+  logger: Option<LoggerConfig>,
+  #[serde(default)]
+  manager: Option<ManagerConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MilkyImplConfig {
   pub id: String,
   pub name: String,
@@ -343,6 +709,25 @@ pub struct MilkyImplConfig {
   pub logger: Option<LoggerConfig>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub manager: Option<ManagerConfig>,
+}
+
+impl<'de> Deserialize<'de> for MilkyImplConfig {
+  fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+    let raw = RawMilkyImplConfig::deserialize(deserializer)?;
+    let (server, nested_token) = match raw.server {
+      MilkyServerField::Url(u) => (u, None),
+      MilkyServerField::Object { url, access_token } => (url, access_token),
+    };
+    Ok(Self {
+      id: raw.id,
+      name: raw.name,
+      server,
+      access_token: raw.access_token.or(nested_token),
+      philia: raw.philia,
+      logger: raw.logger,
+      manager: raw.manager,
+    })
+  }
 }
 
 impl MilkyImplConfig {
@@ -396,15 +781,20 @@ fn is_http_or_ws_url(s: &str) -> bool {
 pub struct ConfigBuilder;
 
 impl ConfigBuilder {
-  /// Trims comma-separated Socket addresses, keeping `tcp://` and `file://` prefixes
-  /// and normalizing bare paths to `file://<path>`.
+  /// Trims comma-separated Socket addresses, keeping `tcp://`, `file://`, and `Impl/`/`App/`
+  /// project references while normalizing bare filesystem paths to `file://<path>`.
   pub fn parse_socket_paths(input: &str) -> Result<Vec<String>> {
     let paths: Vec<String> = input
       .split(',')
       .map(str::trim)
       .filter(|s| !s.is_empty())
       .map(|s| {
-        if s.starts_with("tcp://") || s.starts_with("file://") {
+        if s.starts_with("tcp://")
+          || s.starts_with("file://")
+          || s.starts_with("unix://")
+          || s.starts_with("Impl/")
+          || s.starts_with("App/")
+        {
           s.to_string()
         } else {
           format!("file://{s}")
@@ -439,6 +829,31 @@ impl ConfigBuilder {
         return Err(PhiliaError::new(
           "TypeError",
           format!("invalid websocket URL: {p}"),
+        ));
+      }
+    }
+    Ok(paths)
+  }
+
+  /// Trims comma-separated HTTP URLs and rejects empty or invalid entries.
+  pub fn parse_http_paths(input: &str) -> Result<Vec<String>> {
+    let paths: Vec<String> = input
+      .split(',')
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(ToString::to_string)
+      .collect();
+    if paths.is_empty() {
+      return Err(PhiliaError::new(
+        "TypeError",
+        "http client paths must not be empty",
+      ));
+    }
+    for p in &paths {
+      if !is_http_url(p) {
+        return Err(PhiliaError::new(
+          "TypeError",
+          format!("invalid http URL: {p}"),
         ));
       }
     }
@@ -503,6 +918,35 @@ impl ConfigBuilder {
     Ok(cfg)
   }
 
+  pub fn philia_http_server(port: u16) -> Result<PhiliaRpcConfig> {
+    let cfg = PhiliaRpcConfig {
+      name: "Philia".to_string(),
+      rpc_type: PhiliaRpcType::Http,
+      role: PhiliaRpcRole::Server,
+      path: Some(PhiliaRpcPath::Port(port)),
+      opts: None,
+      logger: None,
+      http: None,
+    };
+    cfg.verify()?;
+    Ok(cfg)
+  }
+
+  pub fn philia_http_client(raw_paths: &str) -> Result<PhiliaRpcConfig> {
+    let paths = Self::parse_http_paths(raw_paths)?;
+    let cfg = PhiliaRpcConfig {
+      name: "Philia".to_string(),
+      rpc_type: PhiliaRpcType::Http,
+      role: PhiliaRpcRole::Client,
+      path: Some(PhiliaRpcPath::List(paths)),
+      opts: None,
+      logger: None,
+      http: None,
+    };
+    cfg.verify()?;
+    Ok(cfg)
+  }
+
   pub fn onebot_v11_impl(
     name: impl Into<String>,
     server: OneBotv11ServerConfig,
@@ -512,6 +956,7 @@ impl ConfigBuilder {
       id: new_ulid(),
       name: name.into(),
       server,
+      access_token: None,
       philia,
       logger: None,
       manager: None,
@@ -529,6 +974,7 @@ impl ConfigBuilder {
       id: new_ulid(),
       name: name.into(),
       server,
+      access_token: None,
       philia,
       logger: None,
       manager: None,
@@ -563,6 +1009,15 @@ pub enum ProjectKind {
   App,
 }
 
+impl ProjectKind {
+  pub const fn dir_name(self) -> &'static str {
+    match self {
+      Self::Impl => "Impl",
+      Self::App => "App",
+    }
+  }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScannedProject {
   /// Sequential 1-based index across both Impl and App entries (section headers are not counted).
@@ -571,6 +1026,20 @@ pub struct ScannedProject {
   pub name: String,
   pub path: PathBuf,
   pub philia: Option<PhiliaRpcConfig>,
+  pub plugin: Option<String>,
+}
+
+/// Resolve `<dir>/config.yml` or `<dir>/config.yaml` if present.
+pub fn resolve_project_config_file(dir: &Path) -> Option<PathBuf> {
+  let yml = dir.join("config.yml");
+  if yml.is_file() {
+    return Some(yml);
+  }
+  let yaml = dir.join("config.yaml");
+  if yaml.is_file() {
+    return Some(yaml);
+  }
+  None
 }
 
 /// Scans `root_dir/Impl` and `root_dir/App` for project directories, numbering entries
@@ -586,14 +1055,19 @@ pub fn scan_projects(root_dir: &Path) -> Vec<ScannedProject> {
     };
     let mut names = Vec::new();
     for entry in entries.flatten() {
-      if let Some(name) = entry.file_name().to_str() {
-        names.push((name.to_string(), entry.path()));
+      let path = entry.path();
+      if path.is_dir()
+        && let Some(name) = entry.file_name().to_str()
+      {
+        names.push((name.to_string(), path));
       }
     }
     names.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (name, path) in names {
-      let philia = read_philia_section(&path.join("config.yml"));
+      let (philia, plugin) = resolve_project_config_file(&path)
+        .map(|cfg_path| read_project_metadata(&cfg_path))
+        .unwrap_or((None, None));
       index += 1;
       results.push(ScannedProject {
         index,
@@ -601,6 +1075,7 @@ pub fn scan_projects(root_dir: &Path) -> Vec<ScannedProject> {
         name,
         path,
         philia,
+        plugin,
       });
     }
   }
@@ -625,9 +1100,19 @@ pub fn scan_socket_server_projects(root_dir: &Path, kind: ProjectKind) -> Vec<Sc
     .collect()
 }
 
-fn read_philia_section(config_path: &Path) -> Option<PhiliaRpcConfig> {
-  let content = std::fs::read_to_string(config_path).ok()?;
-  let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(&content).ok()?;
-  let philia_val = value.get("philia")?;
-  serde_yaml_ng::from_value(philia_val.clone()).ok()
+fn read_project_metadata(config_path: &Path) -> (Option<PhiliaRpcConfig>, Option<String>) {
+  let Ok(content) = std::fs::read_to_string(config_path) else {
+    return (None, None);
+  };
+  let Ok(value) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&content) else {
+    return (None, None);
+  };
+  let philia = value
+    .get("philia")
+    .and_then(|v| serde_yaml_ng::from_value(v.clone()).ok());
+  let plugin = value
+    .get("plugin")
+    .and_then(|v| v.as_str())
+    .map(ToOwned::to_owned);
+  (philia, plugin)
 }
