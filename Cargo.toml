@@ -47,14 +47,14 @@ ulid = { version = "1", features = ["serde"] }
 url = "2"
 zstd = "0.13"
 
-philia-util = { path = "crates/philia-util" }
-philia-connect = { path = "crates/philia-connect" }
-philia-protocol = { path = "crates/philia-protocol" }
-philia-onebot = { path = "crates/philia-onebot" }
-philia-milky = { path = "crates/philia-milky" }
-philia-oicq = { path = "crates/philia-oicq" }
-philia-plugin = { path = "crates/philia-plugin" }
-philia-project = { path = "crates/philia-project" }
+philia-util = { version = "0.0.1", path = "crates/philia-util" }
+philia-connect = { version = "0.0.1", path = "crates/philia-connect" }
+philia-protocol = { version = "0.0.1", path = "crates/philia-protocol" }
+philia-onebot = { version = "0.0.1", path = "crates/philia-onebot" }
+philia-milky = { version = "0.0.1", path = "crates/philia-milky" }
+philia-oicq = { version = "0.0.1", path = "crates/philia-oicq" }
+philia-plugin = { version = "0.0.1", path = "crates/philia-plugin" }
+philia-project = { version = "0.0.1", path = "crates/philia-project" }
 
 [package]
 name = "philia-rs"

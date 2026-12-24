@@ -1,8 +1,11 @@
 [package]
 name = "philia-connect"
+description = "Asynchronous bidirectional RPC transport over Socket, WebSocket, and HTTP for Philia"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 async-trait.workspace = true

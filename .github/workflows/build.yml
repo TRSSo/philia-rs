@@ -65,17 +65,17 @@ jobs:
             -D warnings
 
       - run: cargo test -r --workspace
-      - run: cargo build -r --bin philia
+      - run: cargo build -r
 
       - name: Stage release binary
         shell: bash
-        run: mv "target/release/philia${{ matrix.ext }}" "philia-${{ matrix.artifact }}${{ matrix.ext }}"
+        run: mv "target/release/philia-rs${{ matrix.ext }}" "philia-rs-${{ matrix.artifact }}${{ matrix.ext }}"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: philia-${{ matrix.artifact }}
-          path: philia-${{ matrix.artifact }}${{ matrix.ext }}
+          name: philia-rs-${{ matrix.artifact }}
+          path: philia-rs-${{ matrix.artifact }}${{ matrix.ext }}
           if-no-files-found: error
 
   release:
@@ -89,7 +89,7 @@ jobs:
       - name: Download all build artifacts
         uses: actions/download-artifact@v8
         with:
-          pattern: philia-*
+          pattern: philia-rs-*
           path: assets
           merge-multiple: true
 

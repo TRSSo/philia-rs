@@ -1,8 +1,11 @@
 [package]
 name = "philia-protocol"
+description = "Philia universal chat interface protocol types, event router, and TTY runtime"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 async-trait.workspace = true
