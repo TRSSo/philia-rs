@@ -65,17 +65,17 @@ jobs:
             -D warnings
 
       - run: cargo test -r --workspace
-      - run: cargo build -r --bin philia
+      - run: cargo build -r --bin philia-rs
 
       - name: Stage release binary
         shell: bash
-        run: mv "target/release/philia${{ matrix.ext }}" "philia-${{ matrix.artifact }}${{ matrix.ext }}"
+        run: mv "target/release/philia-rs${{ matrix.ext }}" "philia-rs-${{ matrix.artifact }}${{ matrix.ext }}"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: philia-${{ matrix.artifact }}
-          path: philia-${{ matrix.artifact }}${{ matrix.ext }}
+          name: philia-rs-${{ matrix.artifact }}
+          path: philia-rs-${{ matrix.artifact }}${{ matrix.ext }}
           if-no-files-found: error
 
   release:
@@ -89,7 +89,7 @@ jobs:
       - name: Download all build artifacts
         uses: actions/download-artifact@v8
         with:
-          pattern: philia-*
+          pattern: philia-rs-*
           path: assets
           merge-multiple: true
 
@@ -97,3 +97,21 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           files: assets/*
+
+  publish:
+    name: Publish to crates.io
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - name: Publish workspace crates
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::notice::CARGO_REGISTRY_TOKEN is not configured; skipping crates.io publish."
+            exit 0
+          fi
+          cargo publish --workspace

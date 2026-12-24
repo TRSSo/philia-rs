@@ -1,8 +1,11 @@
 [package]
 name = "philia-onebot"
+description = "OneBot v11 implementation and application protocol adapter for Philia"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 async-trait.workspace = true

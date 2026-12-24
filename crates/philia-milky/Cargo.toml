@@ -1,8 +1,11 @@
 [package]
 name = "philia-milky"
+description = "Milky 1.3 protocol implementation and converter for Philia"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 async-trait.workspace = true
