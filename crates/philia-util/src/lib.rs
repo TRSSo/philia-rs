@@ -6,10 +6,11 @@ pub mod logger;
 pub use address::{TcpEndpoint, parse_tcp_address};
 pub use config::{ConfigStore, make_config, make_config_with_keep, merge_yaml};
 pub use data::{
-  file_uri_to_path, find_arrays, format_date, format_datetime, format_time, get_project_dir,
-  is_equal_value, is_equal_value_with_depth, is_sub_value, is_sub_value_with_depth,
-  path_to_file_uri, string_or_buffer, string_or_buffer_lossy, string_or_buffer_or_base64, to_bytes,
-  truncate_log, unix_timestamp_ms, unix_timestamp_sec,
+  decode_file_uri_str, file_uri_to_path, find_arrays, format_date, format_datetime, format_time,
+  get_project_dir, has_windows_drive_prefix, is_equal_value, is_equal_value_with_depth,
+  is_sub_value, is_sub_value_with_depth, path_to_file_uri, percent_decode_utf8, string_or_buffer,
+  string_or_buffer_lossy, string_or_buffer_or_base64, to_bytes, truncate_log, unix_timestamp_ms,
+  unix_timestamp_sec,
 };
 pub use logger::{
   LogEntry, LogHook, LogLevel, Logger, LoggerManager, close_stdout, format_category, get_logger,

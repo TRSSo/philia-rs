@@ -193,39 +193,196 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
   (y, m as u32, d as u32)
 }
 
-/// Converts a `file://` URI (RFC 8089 `file:///C:/...`, `file://localhost/...`,
-/// percent-encoded paths, or informal `file://C:\...` / `file:///tmp/...`) or a
-/// plain filesystem path string into a [`PathBuf`].
-pub fn file_uri_to_path(uri_or_path: &str) -> PathBuf {
-  let Some(rest) = uri_or_path.strip_prefix("file://") else {
-    return PathBuf::from(uri_or_path);
-  };
-
-  if let Ok(url) = url::Url::parse(uri_or_path)
-    && let Ok(path) = url.to_file_path()
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+  if s
+    .get(..prefix.len())
+    .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
   {
-    return path;
+    Some(&s[prefix.len()..])
+  } else {
+    None
+  }
+}
+
+/// Returns `true` if `s` starts with a Windows drive-letter prefix (`C:`, `C:/...`, or `C:\...`).
+pub fn has_windows_drive_prefix(s: &str) -> bool {
+  let b = s.as_bytes();
+  b.len() >= 2
+    && b[0].is_ascii_alphabetic()
+    && b[1] == b':'
+    && (b.len() == 2 || b[2] == b'/' || b[2] == b'\\')
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+  match byte {
+    b'0'..=b'9' => Some(byte - b'0'),
+    b'a'..=b'f' => Some(byte - b'a' + 10),
+    b'A'..=b'F' => Some(byte - b'A' + 10),
+    _ => None,
+  }
+}
+
+fn decode_hex_triplet(bytes: &[u8], idx: usize) -> Option<u8> {
+  if idx + 2 < bytes.len() && bytes[idx] == b'%' {
+    let hi = hex_nibble(bytes[idx + 1])?;
+    let lo = hex_nibble(bytes[idx + 2])?;
+    Some((hi << 4) | lo)
+  } else {
+    None
+  }
+}
+
+/// Percent-decodes UTF-8 `%XX` byte sequences in `input` in a single pass, safely preserving
+/// literal `%` characters for truncated, non-hex, or invalid-UTF-8 sequences.
+pub fn percent_decode_utf8(input: &str) -> String {
+  if !input.contains('%') {
+    return input.to_string();
   }
 
-  #[cfg(windows)]
-  {
-    let rest = if let Some(stripped) = rest.strip_prefix('/') {
-      let b = stripped.as_bytes();
-      if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-        stripped
-      } else {
-        rest
+  let bytes = input.as_bytes();
+  let mut out = String::with_capacity(bytes.len());
+  let mut raw_buf = Vec::new();
+  let mut i = 0;
+
+  while i < bytes.len() {
+    if decode_hex_triplet(bytes, i).is_some() {
+      let run_start = i;
+      raw_buf.clear();
+      while let Some(b) = decode_hex_triplet(bytes, i) {
+        raw_buf.push(b);
+        i += 3;
+      }
+
+      let mut pos = 0;
+      while pos < raw_buf.len() {
+        match std::str::from_utf8(&raw_buf[pos..]) {
+          Ok(valid) => {
+            out.push_str(valid);
+            break;
+          }
+          Err(err) => {
+            let valid_len = err.valid_up_to();
+            if valid_len > 0 {
+              out.push_str(
+                std::str::from_utf8(&raw_buf[pos..pos + valid_len])
+                  .expect("valid_up_to guarantees valid UTF-8 slice"),
+              );
+              pos += valid_len;
+            }
+            let bad_len = err.error_len().unwrap_or(raw_buf.len() - pos);
+            out.push_str(&input[(run_start + pos * 3)..(run_start + (pos + bad_len) * 3)]);
+            pos += bad_len;
+          }
+        }
       }
     } else {
-      rest
-    };
-    PathBuf::from(rest)
+      let lit_start = i;
+      i += 1;
+      while i < bytes.len() && decode_hex_triplet(bytes, i).is_none() {
+        i += 1;
+      }
+      out.push_str(&input[lit_start..i]);
+    }
   }
 
-  #[cfg(not(windows))]
-  {
-    PathBuf::from(rest)
+  out
+}
+
+fn format_unc_path(body_without_leading_slashes: &str, windows_style: bool) -> String {
+  if windows_style {
+    format!(r"\\{}", body_without_leading_slashes.replace('/', "\\"))
+  } else {
+    format!("//{}", body_without_leading_slashes.replace('\\', "/"))
   }
+}
+
+fn format_drive_path(drive_path: &str, windows_style: bool) -> String {
+  if drive_path.len() == 2 {
+    if windows_style {
+      format!(r"{drive_path}\")
+    } else {
+      format!("{drive_path}/")
+    }
+  } else if windows_style {
+    drive_path.replace('/', "\\")
+  } else {
+    drive_path.replace('\\', "/")
+  }
+}
+
+/// Decodes a `file://` URI (or returns a plain path unchanged) into a path string,
+/// formatting Windows drive and UNC separators according to `windows_style` while preserving
+/// drive-less POSIX paths (`/tmp/...`) and malformed `%` sequences safely across platforms.
+pub fn decode_file_uri_str(uri_or_path: &str, windows_style: bool) -> String {
+  let Some(raw_rest) = strip_ascii_prefix_ignore_case(uri_or_path, "file://") else {
+    return uri_or_path.to_string();
+  };
+
+  if raw_rest.is_empty() {
+    return String::new();
+  }
+
+  if (raw_rest.starts_with("//") && !raw_rest.starts_with("///")) || raw_rest.starts_with(r"\\") {
+    let decoded = percent_decode_utf8(&raw_rest[2..]);
+    let trimmed = decoded.trim_start_matches(['/', '\\']);
+    if trimmed.is_empty() {
+      return "/".to_string();
+    }
+    return format_unc_path(trimmed, windows_style);
+  }
+
+  let after_host = if let Some(after_local) = strip_ascii_prefix_ignore_case(raw_rest, "localhost")
+  {
+    if after_local.is_empty() {
+      return "/".to_string();
+    }
+    if after_local.starts_with('/') || after_local.starts_with('\\') {
+      after_local
+    } else {
+      raw_rest
+    }
+  } else {
+    raw_rest
+  };
+
+  let decoded = percent_decode_utf8(after_host);
+
+  if decoded.starts_with('/') || decoded.starts_with('\\') {
+    if has_windows_drive_prefix(&decoded[1..]) {
+      return format_drive_path(&decoded[1..], windows_style);
+    }
+    return decoded;
+  }
+
+  if has_windows_drive_prefix(&decoded) {
+    return format_drive_path(&decoded, windows_style);
+  }
+
+  if decoded == "."
+    || decoded == ".."
+    || decoded.starts_with("./")
+    || decoded.starts_with("../")
+    || decoded.starts_with(r".\")
+    || decoded.starts_with(r"..\")
+  {
+    return decoded;
+  }
+
+  if decoded.contains('/') || decoded.contains('\\') {
+    return format_unc_path(&decoded, windows_style);
+  }
+
+  decoded
+}
+
+/// Converts a `file://` URI (RFC 8089 `file:///C:/...`, `file://localhost/...`,
+/// `file://server/share/...`, percent-encoded UTF-8 paths, or informal `file://C:\...` /
+/// `file:///tmp/...`) or a plain filesystem path string into a [`PathBuf`].
+pub fn file_uri_to_path(uri_or_path: &str) -> PathBuf {
+  if strip_ascii_prefix_ignore_case(uri_or_path, "file://").is_none() {
+    return PathBuf::from(uri_or_path);
+  }
+  PathBuf::from(decode_file_uri_str(uri_or_path, cfg!(windows)))
 }
 
 /// Converts an absolute filesystem [`Path`] into an RFC 8089 `file://` URI string.

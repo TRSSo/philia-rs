@@ -270,7 +270,7 @@ impl SocketServer {
     } else {
       #[cfg(target_os = "linux")]
       {
-        let explicit_fs = path.starts_with("unix://");
+        let explicit_fs = crate::socket::address::has_unix_uri_scheme(path);
         let socket_path = crate::socket::address::resolve_unix_socket_path(path);
         let listener = if explicit_fs {
           if let Some(parent) = socket_path.parent() {
