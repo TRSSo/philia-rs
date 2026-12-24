@@ -6,13 +6,13 @@ pub mod types;
 
 pub use app::{PluginAppConfig, PluginAppHost};
 pub use context::{
-    BaseContext, BoxFuture, GlobalContext, HookCancelHandle, HookHandler, HookOptions,
-    HookRegistry, PluginContext,
+  BaseContext, BoxFuture, GlobalContext, HookCancelHandle, HookHandler, HookOptions, HookRegistry,
+  PluginContext,
 };
 pub use event::{EventDispatcher, extract_text_message};
 pub use manager::{PluginManager, RegisteredCommand, RegisteredEvent, RegisteredMiddleware};
 pub use types::{
-    CommandConfig, CommandDef, CommandHandler, CommandMatch, CommandMatcher, EventDef,
-    EventHandler, MiddlewareDef, MiddlewareHandler, NextFn, PermissionLevel, Plugin, PluginBuilder,
-    PluginDef, ScheduleDef, ScheduleHandler,
+  CommandConfig, CommandDef, CommandHandler, CommandMatch, CommandMatcher, EventDef, EventHandler,
+  MiddlewareDef, MiddlewareHandler, NextFn, PermissionLevel, Plugin, PluginBuilder, PluginDef,
+  ScheduleDef, ScheduleHandler,
 };

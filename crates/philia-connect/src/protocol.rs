@@ -15,284 +15,283 @@ pub const STATUS_ERROR: u8 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MetaInfo {
-    pub id: String,
-    pub name: String,
-    pub version: u32,
-    pub encode: Vec<String>,
-    pub verify: Vec<String>,
+  pub id: String,
+  pub name: String,
+  pub version: u32,
+  pub encode: Vec<String>,
+  pub verify: Vec<String>,
 }
 
 impl MetaInfo {
-    pub fn new(name: impl Into<String>, compress_first: bool) -> Self {
-        let cfg = EncodersConfig::default_list(compress_first);
-        Self {
-            id: new_ulid(),
-            name: name.into(),
-            version: PROTOCOL_VERSION,
-            encode: cfg.encode,
-            verify: cfg.verify,
-        }
+  pub fn new(name: impl Into<String>, compress_first: bool) -> Self {
+    let cfg = EncodersConfig::default_list(compress_first);
+    Self {
+      id: new_ulid(),
+      name: name.into(),
+      version: PROTOCOL_VERSION,
+      encode: cfg.encode,
+      verify: cfg.verify,
     }
+  }
 
-    pub fn default_client() -> Self {
-        Self::new("Client", false)
-    }
+  pub fn default_client() -> Self {
+    Self::new("Client", false)
+  }
 
-    pub fn default_server() -> Self {
-        Self::new("Server", false)
-    }
+  pub fn default_server() -> Self {
+    Self::new("Server", false)
+  }
 
-    pub fn encoders_config(&self) -> EncodersConfig {
-        EncodersConfig::new(self.encode.clone(), self.verify.clone())
-    }
+  pub fn encoders_config(&self) -> EncodersConfig {
+    EncodersConfig::new(self.encode.clone(), self.verify.clone())
+  }
 }
 
 #[derive(Debug, Clone)]
 pub struct TimeoutConfig {
-    pub send: Duration,
-    pub wait: Duration,
-    pub idle: Duration,
-    pub retry: usize,
+  pub send: Duration,
+  pub wait: Duration,
+  pub idle: Duration,
+  pub retry: usize,
 }
 
 impl Default for TimeoutConfig {
-    fn default() -> Self {
-        Self {
-            send: Duration::from_secs(5),
-            wait: Duration::from_secs(60),
-            idle: Duration::from_secs(300),
-            retry: 3,
-        }
+  fn default() -> Self {
+    Self {
+      send: Duration::from_secs(5),
+      wait: Duration::from_secs(60),
+      idle: Duration::from_secs(300),
+      retry: 3,
     }
+  }
 }
 
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
-    pub meta: MetaInfo,
-    pub timeout: TimeoutConfig,
-    pub compress: bool,
-    pub emit_async_ack: bool,
+  pub meta: MetaInfo,
+  pub timeout: TimeoutConfig,
+  pub compress: bool,
+  pub emit_async_ack: bool,
 }
 
 impl Default for ConnectOptions {
-    fn default() -> Self {
-        Self {
-            meta: MetaInfo::default_client(),
-            timeout: TimeoutConfig::default(),
-            compress: false,
-            emit_async_ack: false,
-        }
+  fn default() -> Self {
+    Self {
+      meta: MetaInfo::default_client(),
+      timeout: TimeoutConfig::default(),
+      compress: false,
+      emit_async_ack: false,
     }
+  }
 }
 
 impl ConnectOptions {
-    pub fn with_compress(mut self, compress: bool) -> Self {
-        self.compress = compress;
-        let cfg = EncodersConfig::default_list(compress);
-        self.meta.encode = cfg.encode;
-        self.meta.verify = cfg.verify;
-        self
-    }
+  pub fn with_compress(mut self, compress: bool) -> Self {
+    self.compress = compress;
+    let cfg = EncodersConfig::default_list(compress);
+    self.meta.encode = cfg.encode;
+    self.meta.verify = cfg.verify;
+    self
+  }
 
-    pub fn with_meta(mut self, meta: MetaInfo) -> Self {
-        self.meta = meta;
-        self
-    }
+  pub fn with_meta(mut self, meta: MetaInfo) -> Self {
+    self.meta = meta;
+    self
+  }
 
-    pub fn with_timeout(mut self, timeout: TimeoutConfig) -> Self {
-        self.timeout = timeout;
-        self
-    }
+  pub fn with_timeout(mut self, timeout: TimeoutConfig) -> Self {
+    self.timeout = timeout;
+    self
+  }
 
-    pub fn with_emit_async_ack(mut self, emit: bool) -> Self {
-        self.emit_async_ack = emit;
-        self
-    }
+  pub fn with_emit_async_ack(mut self, emit: bool) -> Self {
+    self.emit_async_ack = emit;
+    self
+  }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ErrorData {
-    pub name: String,
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+  pub name: String,
+  pub message: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub error: Option<String>,
 }
 
 impl ErrorData {
-    pub fn from_philia_error(err: &PhiliaError) -> Self {
-        let error = err.detail.as_ref().and_then(|v| {
-            v.get("error")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .or_else(|| Some(v.to_string()))
-        });
-        Self {
-            name: err.name.clone(),
-            message: err.message.clone(),
-            error,
-        }
+  pub fn from_philia_error(err: &PhiliaError) -> Self {
+    let error = err.detail.as_ref().and_then(|v| {
+      v.get("error")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| Some(v.to_string()))
+    });
+    Self {
+      name: err.name.clone(),
+      message: err.message.clone(),
+      error,
     }
+  }
 
-    pub fn to_philia_error(&self) -> PhiliaError {
-        let mut err = PhiliaError::new(&self.name, &self.message);
-        if let Some(detail) = &self.error {
-            err = err.with_detail(Value::String(detail.clone()));
-        }
-        err
+  pub fn to_philia_error(&self) -> PhiliaError {
+    let mut err = PhiliaError::new(&self.name, &self.message);
+    if let Some(detail) = &self.error {
+      err = err.with_detail(Value::String(detail.clone()));
     }
+    err
+  }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Frame {
-    Request {
-        id: String,
-        name: String,
-        data: Option<Value>,
-    },
-    Response {
-        id: String,
-        data: Option<Value>,
-    },
-    Async {
-        id: String,
-        time: Option<f64>,
-    },
-    Error {
-        id: String,
-        data: ErrorData,
-    },
+  Request {
+    id: String,
+    name: String,
+    data: Option<Value>,
+  },
+  Response {
+    id: String,
+    data: Option<Value>,
+  },
+  Async {
+    id: String,
+    time: Option<f64>,
+  },
+  Error {
+    id: String,
+    data: ErrorData,
+  },
 }
 
 impl Frame {
-    pub fn id(&self) -> &str {
-        match self {
-            Self::Request { id, .. }
-            | Self::Response { id, .. }
-            | Self::Async { id, .. }
-            | Self::Error { id, .. } => id,
-        }
+  pub fn id(&self) -> &str {
+    match self {
+      Self::Request { id, .. }
+      | Self::Response { id, .. }
+      | Self::Async { id, .. }
+      | Self::Error { id, .. } => id,
     }
+  }
 
-    pub fn code(&self) -> u8 {
-        match self {
-            Self::Request { .. } => STATUS_REQUEST,
-            Self::Response { .. } => STATUS_RESPONSE,
-            Self::Async { .. } => STATUS_ASYNC,
-            Self::Error { .. } => STATUS_ERROR,
-        }
+  pub fn code(&self) -> u8 {
+    match self {
+      Self::Request { .. } => STATUS_REQUEST,
+      Self::Response { .. } => STATUS_RESPONSE,
+      Self::Async { .. } => STATUS_ASYNC,
+      Self::Error { .. } => STATUS_ERROR,
     }
+  }
 
-    pub fn is_terminal(&self) -> bool {
-        matches!(self, Self::Response { .. } | Self::Error { .. })
-    }
+  pub fn is_terminal(&self) -> bool {
+    matches!(self, Self::Response { .. } | Self::Error { .. })
+  }
 }
 
 #[derive(Serialize, Deserialize)]
 struct WireFrame {
-    id: String,
-    code: u8,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    data: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    time: Option<f64>,
+  id: String,
+  code: u8,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  name: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  data: Option<Value>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  time: Option<f64>,
 }
 
 impl Serialize for Frame {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let wire = match self {
-            Self::Request { id, name, data } => WireFrame {
-                id: id.clone(),
-                code: STATUS_REQUEST,
-                name: Some(name.clone()),
-                data: data.clone(),
-                time: None,
-            },
-            Self::Response { id, data } => WireFrame {
-                id: id.clone(),
-                code: STATUS_RESPONSE,
-                name: None,
-                data: data.clone(),
-                time: None,
-            },
-            Self::Async { id, time } => WireFrame {
-                id: id.clone(),
-                code: STATUS_ASYNC,
-                name: None,
-                data: None,
-                time: *time,
-            },
-            Self::Error { id, data } => WireFrame {
-                id: id.clone(),
-                code: STATUS_ERROR,
-                name: None,
-                data: Some(serde_json::to_value(data).map_err(serde::ser::Error::custom)?),
-                time: None,
-            },
-        };
-        wire.serialize(serializer)
-    }
+  fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    let wire = match self {
+      Self::Request { id, name, data } => WireFrame {
+        id: id.clone(),
+        code: STATUS_REQUEST,
+        name: Some(name.clone()),
+        data: data.clone(),
+        time: None,
+      },
+      Self::Response { id, data } => WireFrame {
+        id: id.clone(),
+        code: STATUS_RESPONSE,
+        name: None,
+        data: data.clone(),
+        time: None,
+      },
+      Self::Async { id, time } => WireFrame {
+        id: id.clone(),
+        code: STATUS_ASYNC,
+        name: None,
+        data: None,
+        time: *time,
+      },
+      Self::Error { id, data } => WireFrame {
+        id: id.clone(),
+        code: STATUS_ERROR,
+        name: None,
+        data: Some(serde_json::to_value(data).map_err(serde::ser::Error::custom)?),
+        time: None,
+      },
+    };
+    wire.serialize(serializer)
+  }
 }
 
 impl<'de> Deserialize<'de> for Frame {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        let wire = WireFrame::deserialize(deserializer)?;
-        match wire.code {
-            STATUS_REQUEST => {
-                let name = wire
-                    .name
-                    .ok_or_else(|| serde::de::Error::missing_field("name"))?;
-                Ok(Self::Request {
-                    id: wire.id,
-                    name,
-                    data: wire.data,
-                })
-            }
-            STATUS_RESPONSE => Ok(Self::Response {
-                id: wire.id,
-                data: wire.data,
-            }),
-            STATUS_ASYNC => Ok(Self::Async {
-                id: wire.id,
-                time: wire.time,
-            }),
-            STATUS_ERROR => {
-                let raw = wire
-                    .data
-                    .ok_or_else(|| serde::de::Error::missing_field("data"))?;
-                let data: ErrorData =
-                    serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
-                Ok(Self::Error { id: wire.id, data })
-            }
-            other => Err(serde::de::Error::custom(format!(
-                "unsupported frame code: {other}"
-            ))),
-        }
+  fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+    let wire = WireFrame::deserialize(deserializer)?;
+    match wire.code {
+      STATUS_REQUEST => {
+        let name = wire
+          .name
+          .ok_or_else(|| serde::de::Error::missing_field("name"))?;
+        Ok(Self::Request {
+          id: wire.id,
+          name,
+          data: wire.data,
+        })
+      }
+      STATUS_RESPONSE => Ok(Self::Response {
+        id: wire.id,
+        data: wire.data,
+      }),
+      STATUS_ASYNC => Ok(Self::Async {
+        id: wire.id,
+        time: wire.time,
+      }),
+      STATUS_ERROR => {
+        let raw = wire
+          .data
+          .ok_or_else(|| serde::de::Error::missing_field("data"))?;
+        let data: ErrorData = serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
+        Ok(Self::Error { id: wire.id, data })
+      }
+      other => Err(serde::de::Error::custom(format!(
+        "unsupported frame code: {other}"
+      ))),
     }
+  }
 }
 
 pub fn disconnected_error(message: impl Into<String>) -> PhiliaError {
-    PhiliaError::new("Error", message).with_detail(serde_json::json!({
-        "code": "RPC_DISCONNECTED"
-    }))
+  PhiliaError::new("Error", message).with_detail(serde_json::json!({
+      "code": "RPC_DISCONNECTED"
+  }))
 }
 
 pub fn timeout_error(timeout: Duration) -> PhiliaError {
-    PhiliaError::new("Error", "Waiting for message timed out").with_detail(serde_json::json!({
-        "timeout": timeout.as_millis() as u64
-    }))
+  PhiliaError::new("Error", "Waiting for message timed out").with_detail(serde_json::json!({
+      "timeout": timeout.as_millis() as u64
+  }))
 }
 
 pub fn check_meta_version(local: &MetaInfo, remote: &MetaInfo) -> Result<()> {
-    if local.version != remote.version {
-        return Err(PhiliaError::new(
-            "ProtocolError",
-            format!(
-                "Unsupported protocol version: local={}, remote={}",
-                local.version, remote.version
-            ),
-        ));
-    }
-    Ok(())
+  if local.version != remote.version {
+    return Err(PhiliaError::new(
+      "ProtocolError",
+      format!(
+        "Unsupported protocol version: local={}, remote={}",
+        local.version, remote.version
+      ),
+    ));
+  }
+  Ok(())
 }

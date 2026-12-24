@@ -17,1036 +17,1040 @@ use tokio::net::{TcpListener, TcpStream};
 
 #[test]
 fn test_encoder_all_codecs_and_transforms_roundtrip() {
-    let sample = json!({
-        "id": "01J00000000000000000000000",
-        "code": 0,
-        "name": "echo",
-        "data": { "text": "hello", "num": 42, "arr": [1, 2, 3], "flag": true }
-    });
-    let codecs = [Codec::Json, Codec::MsgPack];
-    let transforms = [
-        Transform::None,
-        Transform::Crc32,
-        Transform::Md5,
-        Transform::Sha256,
-        Transform::Sha3_512,
-        Transform::Gzip,
-        Transform::Zstd,
-    ];
-    for codec in codecs {
-        for transform in transforms {
-            let enc = Encoder::new(codec, transform);
-            let bytes = enc.encode_value(&sample).expect("encode should succeed");
-            let decoded = enc.decode_value(&bytes).expect("decode should succeed");
-            assert_eq!(decoded, sample, "mismatch for {codec:?} + {transform:?}");
-        }
+  let sample = json!({
+      "id": "01J00000000000000000000000",
+      "code": 0,
+      "name": "echo",
+      "data": { "text": "hello", "num": 42, "arr": [1, 2, 3], "flag": true }
+  });
+  let codecs = [Codec::Json, Codec::MsgPack];
+  let transforms = [
+    Transform::None,
+    Transform::Crc32,
+    Transform::Md5,
+    Transform::Sha256,
+    Transform::Sha3_512,
+    Transform::Gzip,
+    Transform::Zstd,
+  ];
+  for codec in codecs {
+    for transform in transforms {
+      let enc = Encoder::new(codec, transform);
+      let bytes = enc.encode_value(&sample).expect("encode should succeed");
+      let decoded = enc.decode_value(&bytes).expect("decode should succeed");
+      assert_eq!(decoded, sample, "mismatch for {codec:?} + {transform:?}");
     }
+  }
 }
 
 #[test]
 fn test_encoder_tampering_and_truncation_detection() {
-    let payload = json!({ "msg": "integrity-check" });
-    for transform in [
-        Transform::Crc32,
-        Transform::Md5,
-        Transform::Sha256,
-        Transform::Sha3_512,
-    ] {
-        let enc = Encoder::new(Codec::Json, transform);
-        let mut bytes = enc.encode_value(&payload).expect("encode");
-        let last = bytes.len() - 1;
-        bytes[last] ^= 0xFF;
-        assert!(
-            enc.decode_value(&bytes).is_err(),
-            "tampered payload should fail for {transform:?}"
-        );
-        assert!(
-            enc.decode_value(&bytes[..2]).is_err(),
-            "truncated header should fail for {transform:?}"
-        );
-    }
+  let payload = json!({ "msg": "integrity-check" });
+  for transform in [
+    Transform::Crc32,
+    Transform::Md5,
+    Transform::Sha256,
+    Transform::Sha3_512,
+  ] {
+    let enc = Encoder::new(Codec::Json, transform);
+    let mut bytes = enc.encode_value(&payload).expect("encode");
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xFF;
+    assert!(
+      enc.decode_value(&bytes).is_err(),
+      "tampered payload should fail for {transform:?}"
+    );
+    assert!(
+      enc.decode_value(&bytes[..2]).is_err(),
+      "truncated header should fail for {transform:?}"
+    );
+  }
 }
 
 #[test]
 fn test_encoder_directional_negotiation() {
-    let local = EncodersConfig::new(
-        vec!["JSON".into(), "MsgPack".into()],
-        vec!["CRC32".into(), "SHA256".into()],
-    );
-    let remote = EncodersConfig::new(
-        vec!["MsgPack".into(), "JSON".into()],
-        vec!["SHA256".into(), "CRC32".into()],
-    );
-    let enc_local = Encoder::negotiate(&local, &remote).expect("local negotiate");
-    let enc_remote = Encoder::negotiate(&remote, &local).expect("remote negotiate");
+  let local = EncodersConfig::new(
+    vec!["JSON".into(), "MsgPack".into()],
+    vec!["CRC32".into(), "SHA256".into()],
+  );
+  let remote = EncodersConfig::new(
+    vec!["MsgPack".into(), "JSON".into()],
+    vec!["SHA256".into(), "CRC32".into()],
+  );
+  let enc_local = Encoder::negotiate(&local, &remote).expect("local negotiate");
+  let enc_remote = Encoder::negotiate(&remote, &local).expect("remote negotiate");
 
-    assert_eq!(enc_local.encode_codec, Codec::Json);
-    assert_eq!(enc_local.decode_codec, Codec::MsgPack);
-    assert_eq!(enc_local.encode_transform, Transform::Crc32);
-    assert_eq!(enc_local.decode_transform, Transform::Sha256);
+  assert_eq!(enc_local.encode_codec, Codec::Json);
+  assert_eq!(enc_local.decode_codec, Codec::MsgPack);
+  assert_eq!(enc_local.encode_transform, Transform::Crc32);
+  assert_eq!(enc_local.decode_transform, Transform::Sha256);
 
-    let msg = json!({ "dir": "l->r" });
-    let wire = enc_local.encode_value(&msg).expect("local encode");
-    assert_eq!(enc_remote.decode_value(&wire).expect("remote decode"), msg);
+  let msg = json!({ "dir": "l->r" });
+  let wire = enc_local.encode_value(&msg).expect("local encode");
+  assert_eq!(enc_remote.decode_value(&wire).expect("remote decode"), msg);
 
-    let reply = json!({ "dir": "r->l" });
-    let wire_reply = enc_remote.encode_value(&reply).expect("remote encode");
-    assert_eq!(
-        enc_local.decode_value(&wire_reply).expect("local decode"),
-        reply
-    );
+  let reply = json!({ "dir": "r->l" });
+  let wire_reply = enc_remote.encode_value(&reply).expect("remote encode");
+  assert_eq!(
+    enc_local.decode_value(&wire_reply).expect("local decode"),
+    reply
+  );
 }
 
 #[test]
 fn test_encoder_incompatible_negotiation_fails() {
-    let a = EncodersConfig::new(vec!["JSON".into()], vec!["CRC32".into()]);
-    let b = EncodersConfig::new(vec!["MsgPack".into()], vec!["CRC32".into()]);
-    assert!(Encoder::negotiate(&a, &b).is_err());
+  let a = EncodersConfig::new(vec!["JSON".into()], vec!["CRC32".into()]);
+  let b = EncodersConfig::new(vec!["MsgPack".into()], vec!["CRC32".into()]);
+  assert!(Encoder::negotiate(&a, &b).is_err());
 
-    let c = EncodersConfig::new(vec!["JSON".into()], vec!["MD5".into()]);
-    assert!(Encoder::negotiate(&a, &c).is_err());
+  let c = EncodersConfig::new(vec!["JSON".into()], vec!["MD5".into()]);
+  assert!(Encoder::negotiate(&a, &c).is_err());
 
-    let d = EncodersConfig::new(vec!["Unknown".into()], vec!["CRC32".into()]);
-    assert!(Encoder::negotiate(&d, &d).is_err());
+  let d = EncodersConfig::new(vec!["Unknown".into()], vec!["CRC32".into()]);
+  assert!(Encoder::negotiate(&d, &d).is_err());
 }
 
 #[test]
 fn test_default_handshake_encoder_is_json_crc32() {
-    let hs = Encoder::default_handshake();
-    assert_eq!(hs.encode_codec, Codec::Json);
-    assert_eq!(hs.decode_codec, Codec::Json);
-    assert_eq!(hs.encode_transform, Transform::Crc32);
-    assert_eq!(hs.decode_transform, Transform::Crc32);
+  let hs = Encoder::default_handshake();
+  assert_eq!(hs.encode_codec, Codec::Json);
+  assert_eq!(hs.decode_codec, Codec::Json);
+  assert_eq!(hs.encode_transform, Transform::Crc32);
+  assert_eq!(hs.decode_transform, Transform::Crc32);
 }
 
 #[test]
 fn test_frame_wire_serialization() {
-    let hs = Encoder::new(Codec::MsgPack, Transform::None);
-    let frames = [
-        Frame::Request {
-            id: "r1".into(),
-            name: "ping".into(),
-            data: Some(json!({"x": 1})),
-        },
-        Frame::Response {
-            id: "r1".into(),
-            data: Some(json!("pong")),
-        },
-        Frame::Async {
-            id: "r1".into(),
-            time: Some(2.5),
-        },
-        Frame::Error {
-            id: "r1".into(),
-            data: ErrorData {
-                name: "TestError".into(),
-                message: "boom".into(),
-                error: Some("trace".into()),
-            },
-        },
-    ];
-    for frame in frames {
-        let json_bytes = serde_json::to_vec(&frame).expect("json ser");
-        let json_back: Frame = serde_json::from_slice(&json_bytes).expect("json de");
-        assert_eq!(json_back, frame);
+  let hs = Encoder::new(Codec::MsgPack, Transform::None);
+  let frames = [
+    Frame::Request {
+      id: "r1".into(),
+      name: "ping".into(),
+      data: Some(json!({"x": 1})),
+    },
+    Frame::Response {
+      id: "r1".into(),
+      data: Some(json!("pong")),
+    },
+    Frame::Async {
+      id: "r1".into(),
+      time: Some(2.5),
+    },
+    Frame::Error {
+      id: "r1".into(),
+      data: ErrorData {
+        name: "TestError".into(),
+        message: "boom".into(),
+        error: Some("trace".into()),
+      },
+    },
+  ];
+  for frame in frames {
+    let json_bytes = serde_json::to_vec(&frame).expect("json ser");
+    let json_back: Frame = serde_json::from_slice(&json_bytes).expect("json de");
+    assert_eq!(json_back, frame);
 
-        let mp_bytes = hs.encode(&frame).expect("mp ser");
-        let mp_back: Frame = hs.decode(&mp_bytes).expect("mp de");
-        assert_eq!(mp_back, frame);
-    }
+    let mp_bytes = hs.encode(&frame).expect("mp ser");
+    let mp_back: Frame = hs.decode(&mp_bytes).expect("mp de");
+    assert_eq!(mp_back, frame);
+  }
 }
 
 #[test]
 fn test_parse_tcp_address_variants() {
-    assert_eq!(
-        parse_tcp_address("tcp://127.0.0.1:8080").unwrap(),
-        ("127.0.0.1".into(), 8080)
-    );
-    assert_eq!(
-        parse_tcp_address("tcp://[::1]:9090").unwrap(),
-        ("::1".into(), 9090)
-    );
-    assert_eq!(parse_tcp_address("tcp://:0").unwrap(), ("".into(), 0));
-    assert!(parse_tcp_address("http://127.0.0.1:8080").is_err());
-    assert!(parse_tcp_address("tcp://127.0.0.1:70000").is_err());
-    assert!(parse_tcp_address("tcp://127.0.0.1:abc").is_err());
-    assert!(parse_tcp_address("tcp://127.0.0.1:80/path").is_err());
+  assert_eq!(
+    parse_tcp_address("tcp://127.0.0.1:8080").unwrap(),
+    ("127.0.0.1".into(), 8080)
+  );
+  assert_eq!(
+    parse_tcp_address("tcp://[::1]:9090").unwrap(),
+    ("::1".into(), 9090)
+  );
+  assert_eq!(parse_tcp_address("tcp://:0").unwrap(), ("".into(), 0));
+  assert!(parse_tcp_address("http://127.0.0.1:8080").is_err());
+  assert!(parse_tcp_address("tcp://127.0.0.1:70000").is_err());
+  assert!(parse_tcp_address("tcp://127.0.0.1:abc").is_err());
+  assert!(parse_tcp_address("tcp://127.0.0.1:80/path").is_err());
 }
 
 #[test]
 fn test_frame_decoder_split_and_joined_chunks() {
-    let f1 = encode_framed(b"alpha");
-    let f2 = encode_framed(b"beta-longer-payload");
-    let mut joined = Vec::new();
-    joined.extend_from_slice(&f1);
-    joined.extend_from_slice(&f2);
+  let f1 = encode_framed(b"alpha");
+  let f2 = encode_framed(b"beta-longer-payload");
+  let mut joined = Vec::new();
+  joined.extend_from_slice(&f1);
+  joined.extend_from_slice(&f2);
 
-    // Feed byte by byte (split header + split payload).
-    let mut dec = FrameDecoder::new();
-    let mut out = Vec::new();
-    for b in &joined {
-        dec.push(&[*b]);
-        while let Some(frame) = dec.next_frame() {
-            out.push(frame);
-        }
+  // Feed byte by byte (split header + split payload).
+  let mut dec = FrameDecoder::new();
+  let mut out = Vec::new();
+  for b in &joined {
+    dec.push(&[*b]);
+    while let Some(frame) = dec.next_frame() {
+      out.push(frame);
     }
-    assert_eq!(
-        out,
-        vec![b"alpha".to_vec(), b"beta-longer-payload".to_vec()]
-    );
+  }
+  assert_eq!(
+    out,
+    vec![b"alpha".to_vec(), b"beta-longer-payload".to_vec()]
+  );
 
-    // Feed all at once (joined multi-frame read).
-    let mut dec2 = FrameDecoder::new();
-    dec2.push(&joined);
-    assert_eq!(dec2.next_frame(), Some(b"alpha".to_vec()));
-    assert_eq!(dec2.next_frame(), Some(b"beta-longer-payload".to_vec()));
-    assert_eq!(dec2.next_frame(), None);
+  // Feed all at once (joined multi-frame read).
+  let mut dec2 = FrameDecoder::new();
+  dec2.push(&joined);
+  assert_eq!(dec2.next_frame(), Some(b"alpha".to_vec()));
+  assert_eq!(dec2.next_frame(), Some(b"beta-longer-payload".to_vec()));
+  assert_eq!(dec2.next_frame(), None);
 }
 
 #[tokio::test]
 async fn test_handle_map_lifecycle_and_once_and_default() {
-    let map = HandleMap::new();
-    map.set_value("version", json!(1));
-    map.set("echo", |params, _ep| async move { Ok(params) });
-    map.set_once("one_shot", |_params, _ep| async move { Ok(json!("first")) });
-    map.set_default(|name, _params, _ep| async move { Ok(json!({ "fallback": name })) });
+  let map = HandleMap::new();
+  map.set_value("version", json!(1));
+  map.set("echo", |params, _ep| async move { Ok(params) });
+  map.set_once("one_shot", |_params, _ep| async move { Ok(json!("first")) });
+  map.set_default(|name, _params, _ep| async move { Ok(json!({ "fallback": name })) });
 
-    struct Dummy;
-    #[async_trait::async_trait]
-    impl RpcEndpoint for Dummy {
-        fn id(&self) -> &str {
-            "d"
-        }
-        fn is_open(&self) -> bool {
-            true
-        }
-        async fn request_raw(&self, _: &str, _: Value) -> philia_util::Result<Value> {
-            Ok(Value::Null)
-        }
+  struct Dummy;
+  #[async_trait::async_trait]
+  impl RpcEndpoint for Dummy {
+    fn id(&self) -> &str {
+      "d"
     }
-    let ep: Arc<dyn RpcEndpoint> = Arc::new(Dummy);
+    fn is_open(&self) -> bool {
+      true
+    }
+    async fn request_raw(&self, _: &str, _: Value) -> philia_util::Result<Value> {
+      Ok(Value::Null)
+    }
+  }
+  let ep: Arc<dyn RpcEndpoint> = Arc::new(Dummy);
 
-    assert_eq!(
-        map.call("version", Value::Null, Arc::clone(&ep))
-            .await
-            .unwrap(),
-        json!(1)
-    );
-    assert_eq!(
-        map.call("echo", json!("hi"), Arc::clone(&ep))
-            .await
-            .unwrap(),
-        json!("hi")
-    );
-    assert_eq!(
-        map.call("one_shot", Value::Null, Arc::clone(&ep))
-            .await
-            .unwrap(),
-        json!("first")
-    );
-    assert_eq!(
-        map.call("one_shot", Value::Null, Arc::clone(&ep))
-            .await
-            .unwrap(),
-        json!({ "fallback": "one_shot" })
-    );
-    let keys = map
-        .call("getHandleList", Value::Null, Arc::clone(&ep))
-        .await
-        .unwrap();
-    assert!(keys.as_array().unwrap().contains(&json!("echo")));
+  assert_eq!(
+    map
+      .call("version", Value::Null, Arc::clone(&ep))
+      .await
+      .unwrap(),
+    json!(1)
+  );
+  assert_eq!(
+    map
+      .call("echo", json!("hi"), Arc::clone(&ep))
+      .await
+      .unwrap(),
+    json!("hi")
+  );
+  assert_eq!(
+    map
+      .call("one_shot", Value::Null, Arc::clone(&ep))
+      .await
+      .unwrap(),
+    json!("first")
+  );
+  assert_eq!(
+    map
+      .call("one_shot", Value::Null, Arc::clone(&ep))
+      .await
+      .unwrap(),
+    json!({ "fallback": "one_shot" })
+  );
+  let keys = map
+    .call("getHandleList", Value::Null, Arc::clone(&ep))
+    .await
+    .unwrap();
+  assert!(keys.as_array().unwrap().contains(&json!("echo")));
 
-    assert!(map.del("echo"));
-    assert_eq!(map.del_many(&["version", "missing"]), vec![true, false]);
+  assert!(map.del("echo"));
+  assert_eq!(map.del_many(&["version", "missing"]), vec![true, false]);
 
-    map.clear();
-    let err = map
-        .call("echo", Value::Null, Arc::clone(&ep))
-        .await
-        .unwrap_err();
-    assert_eq!(err.name, "NotFoundError");
-    assert_eq!(
-        map.call("heartbeat", Value::Null, ep).await.unwrap(),
-        Value::Null
-    );
+  map.clear();
+  let err = map
+    .call("echo", Value::Null, Arc::clone(&ep))
+    .await
+    .unwrap_err();
+  assert_eq!(err.name, "NotFoundError");
+  assert_eq!(
+    map.call("heartbeat", Value::Null, ep).await.unwrap(),
+    Value::Null
+  );
 }
 
 async fn wait_until<F>(timeout: Duration, mut cond: F)
 where
-    F: FnMut() -> bool,
+  F: FnMut() -> bool,
 {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if cond() {
-            return;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "condition not met within {timeout:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
+  let deadline = tokio::time::Instant::now() + timeout;
+  loop {
+    if cond() {
+      return;
     }
+    assert!(
+      tokio::time::Instant::now() < deadline,
+      "condition not met within {timeout:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(5)).await;
+  }
 }
 
 #[tokio::test]
 async fn test_handle_map_async_ack_threshold() {
-    let map = HandleMap::new().with_async_threshold(Duration::from_millis(20));
-    map.set_async_ack_time(Some(5.0));
-    let release = Arc::new(tokio::sync::Notify::new());
-    let release_handler = Arc::clone(&release);
-    map.set("slow", move |_p, _ep| {
-        let release_handler = Arc::clone(&release_handler);
-        async move {
-            release_handler.notified().await;
-            Ok(json!("done"))
-        }
-    });
-
-    struct Dummy;
-    #[async_trait::async_trait]
-    impl RpcEndpoint for Dummy {
-        fn id(&self) -> &str {
-            "d"
-        }
-        fn is_open(&self) -> bool {
-            true
-        }
-        async fn request_raw(&self, _: &str, _: Value) -> philia_util::Result<Value> {
-            Ok(Value::Null)
-        }
+  let map = HandleMap::new().with_async_threshold(Duration::from_millis(20));
+  map.set_async_ack_time(Some(5.0));
+  let release = Arc::new(tokio::sync::Notify::new());
+  let release_handler = Arc::clone(&release);
+  map.set("slow", move |_p, _ep| {
+    let release_handler = Arc::clone(&release_handler);
+    async move {
+      release_handler.notified().await;
+      Ok(json!("done"))
     }
-    let ep: Arc<dyn RpcEndpoint> = Arc::new(Dummy);
-    let acks = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let acks_c = Arc::clone(&acks);
+  });
 
-    let release_on_ack = Arc::clone(&release);
-    let frame = map
-        .execute_frame("id1".into(), "slow".into(), None, ep, move |time| {
-            acks_c.lock().unwrap().push(time);
-            release_on_ack.notify_one();
-        })
-        .await;
-    assert_eq!(*acks.lock().unwrap(), vec![Some(5.0)]);
-    assert_eq!(
-        frame,
-        Frame::Response {
-            id: "id1".into(),
-            data: Some(json!("done")),
-        }
-    );
+  struct Dummy;
+  #[async_trait::async_trait]
+  impl RpcEndpoint for Dummy {
+    fn id(&self) -> &str {
+      "d"
+    }
+    fn is_open(&self) -> bool {
+      true
+    }
+    async fn request_raw(&self, _: &str, _: Value) -> philia_util::Result<Value> {
+      Ok(Value::Null)
+    }
+  }
+  let ep: Arc<dyn RpcEndpoint> = Arc::new(Dummy);
+  let acks = Arc::new(std::sync::Mutex::new(Vec::new()));
+  let acks_c = Arc::clone(&acks);
+
+  let release_on_ack = Arc::clone(&release);
+  let frame = map
+    .execute_frame("id1".into(), "slow".into(), None, ep, move |time| {
+      acks_c.lock().unwrap().push(time);
+      release_on_ack.notify_one();
+    })
+    .await;
+  assert_eq!(*acks.lock().unwrap(), vec![Some(5.0)]);
+  assert_eq!(
+    frame,
+    Frame::Response {
+      id: "id1".into(),
+      data: Some(json!("done")),
+    }
+  );
 }
 
 #[tokio::test]
 async fn test_reply_cache_ttl_and_session_reset() {
-    let mut cache = ReplyCache::new(Duration::from_millis(40));
-    let epoch0 = cache.session();
-    assert!(cache.begin_or_get("req-1").is_none());
-    assert!(matches!(
-        cache.begin_or_get("req-1"),
-        Some(CacheState::InFlight {
-            acknowledged: false,
-            ..
-        })
-    ));
-    assert!(cache.mark_acknowledged(epoch0, "req-1", Some(10.0)));
-    assert!(matches!(
-        cache.begin_or_get("req-1"),
-        Some(CacheState::InFlight {
-            acknowledged: true,
-            time: Some(10.0)
-        })
-    ));
-    let resp = Frame::Response {
-        id: "req-1".into(),
-        data: Some(json!("cached")),
-    };
-    assert!(cache.complete(epoch0, "req-1", resp.clone()));
-    assert!(matches!(
-        cache.begin_or_get("req-1"),
-        Some(CacheState::Completed { .. })
-    ));
-
-    wait_until(Duration::from_secs(2), || {
-        cache.begin_or_get("req-1").is_none()
+  let mut cache = ReplyCache::new(Duration::from_millis(40));
+  let epoch0 = cache.session();
+  assert!(cache.begin_or_get("req-1").is_none());
+  assert!(matches!(
+    cache.begin_or_get("req-1"),
+    Some(CacheState::InFlight {
+      acknowledged: false,
+      ..
     })
-    .await;
+  ));
+  assert!(cache.mark_acknowledged(epoch0, "req-1", Some(10.0)));
+  assert!(matches!(
+    cache.begin_or_get("req-1"),
+    Some(CacheState::InFlight {
+      acknowledged: true,
+      time: Some(10.0)
+    })
+  ));
+  let resp = Frame::Response {
+    id: "req-1".into(),
+    data: Some(json!("cached")),
+  };
+  assert!(cache.complete(epoch0, "req-1", resp.clone()));
+  assert!(matches!(
+    cache.begin_or_get("req-1"),
+    Some(CacheState::Completed { .. })
+  ));
 
-    cache.reset_session();
-    assert!(!cache.complete(epoch0, "req-1", resp));
+  wait_until(Duration::from_secs(2), || {
+    cache.begin_or_get("req-1").is_none()
+  })
+  .await;
+
+  cache.reset_session();
+  assert!(!cache.complete(epoch0, "req-1", resp));
 }
 
 #[tokio::test]
 async fn test_tcp_ipv4_bidirectional_rpc() {
-    let srv_handle = HandleMap::new();
-    srv_handle.set("add", |params, ep| async move {
-        let a = params["a"].as_i64().unwrap_or(0);
-        let b = params["b"].as_i64().unwrap_or(0);
-        // Also verify server->client callback inside handler.
-        let bonus = ep.request_raw("clientBonus", json!(null)).await?;
-        Ok(json!(a + b + bonus.as_i64().unwrap_or(0)))
-    });
+  let srv_handle = HandleMap::new();
+  srv_handle.set("add", |params, ep| async move {
+    let a = params["a"].as_i64().unwrap_or(0);
+    let b = params["b"].as_i64().unwrap_or(0);
+    // Also verify server->client callback inside handler.
+    let bonus = ep.request_raw("clientBonus", json!(null)).await?;
+    Ok(json!(a + b + bonus.as_i64().unwrap_or(0)))
+  });
 
-    let server = SocketServer::from_defaults(srv_handle);
-    server.listen("tcp://127.0.0.1:0").await.expect("listen");
-    let addr = server.local_addr().unwrap();
+  let server = SocketServer::from_defaults(srv_handle);
+  server.listen("tcp://127.0.0.1:0").await.expect("listen");
+  let addr = server.local_addr().unwrap();
 
-    let cli_handle = HandleMap::new();
-    cli_handle.set("clientBonus", |_params, _ep| async move { Ok(json!(10)) });
-    let client = SocketClient::from_defaults(cli_handle);
-    client
-        .connect(&format!("tcp://{addr}"))
-        .await
-        .expect("connect");
+  let cli_handle = HandleMap::new();
+  cli_handle.set("clientBonus", |_params, _ep| async move { Ok(json!(10)) });
+  let client = SocketClient::from_defaults(cli_handle);
+  client
+    .connect(&format!("tcp://{addr}"))
+    .await
+    .expect("connect");
 
-    let res = client
-        .request_raw("add", json!({ "a": 5, "b": 7 }))
-        .await
-        .expect("add");
-    assert_eq!(res, json!(22));
+  let res = client
+    .request_raw("add", json!({ "a": 5, "b": 7 }))
+    .await
+    .expect("add");
+  assert_eq!(res, json!(22));
 
-    // Direct server->client RPC call.
-    let clients = server.clients();
-    assert_eq!(clients.len(), 1);
-    let cb = clients[0]
-        .request("clientBonus", Value::Null)
-        .await
-        .unwrap();
-    assert_eq!(cb, json!(10));
+  // Direct server->client RPC call.
+  let clients = server.clients();
+  assert_eq!(clients.len(), 1);
+  let cb = clients[0]
+    .request("clientBonus", Value::Null)
+    .await
+    .unwrap();
+  assert_eq!(cb, json!(10));
 
-    client.close().await;
-    server.close().await;
+  client.close().await;
+  server.close().await;
 }
 
 #[tokio::test]
 async fn test_tcp_ipv6_loopback_rpc() {
-    let srv_handle = HandleMap::new();
-    srv_handle.set("ping6", |_p, _ep| async move { Ok(json!("pong6")) });
-    let server = SocketServer::from_defaults(srv_handle);
-    if server.listen("tcp://[::1]:0").await.is_err() {
-        // IPv6 loopback disabled in container.
-        return;
-    }
-    let addr = server.local_addr().unwrap();
-    let client = SocketClient::from_defaults(HandleMap::new());
-    client
-        .connect(&format!("tcp://[::1]:{}", addr.port()))
-        .await
-        .expect("connect ipv6");
-    let res = client.request_raw("ping6", Value::Null).await.unwrap();
-    assert_eq!(res, json!("pong6"));
-    client.close().await;
-    server.close().await;
+  let srv_handle = HandleMap::new();
+  srv_handle.set("ping6", |_p, _ep| async move { Ok(json!("pong6")) });
+  let server = SocketServer::from_defaults(srv_handle);
+  if server.listen("tcp://[::1]:0").await.is_err() {
+    // IPv6 loopback disabled in container.
+    return;
+  }
+  let addr = server.local_addr().unwrap();
+  let client = SocketClient::from_defaults(HandleMap::new());
+  client
+    .connect(&format!("tcp://[::1]:{}", addr.port()))
+    .await
+    .expect("connect ipv6");
+  let res = client.request_raw("ping6", Value::Null).await.unwrap();
+  assert_eq!(res, json!("pong6"));
+  client.close().await;
+  server.close().await;
 }
 
 #[tokio::test]
 async fn test_tcp_handshake_with_trailing_rpc_frame_drained() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap();
 
-    let server_task = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let hs_enc = Encoder::default_handshake();
-        let mut dec = FrameDecoder::new();
-        let mut buf = [0u8; 4096];
-        let remote_meta: MetaInfo = loop {
-            if let Some(frame) = dec.next_frame() {
-                break hs_enc.decode(&frame).unwrap();
-            }
-            let n = stream.read(&mut buf).await.unwrap();
-            dec.push(&buf[..n]);
-        };
+  let server_task = tokio::spawn(async move {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let hs_enc = Encoder::default_handshake();
+    let mut dec = FrameDecoder::new();
+    let mut buf = [0u8; 4096];
+    let remote_meta: MetaInfo = loop {
+      if let Some(frame) = dec.next_frame() {
+        break hs_enc.decode(&frame).unwrap();
+      }
+      let n = stream.read(&mut buf).await.unwrap();
+      dec.push(&buf[..n]);
+    };
 
-        let server_meta = MetaInfo::default_server();
-        let data_enc = Encoder::negotiate(
-            &server_meta.encoders_config(),
-            &remote_meta.encoders_config(),
-        )
-        .unwrap();
-        let hs_bytes = hs_enc.encode(&server_meta).unwrap();
-        let req = Frame::Request {
-            id: "early-1".into(),
-            name: "greet".into(),
-            data: Some(json!("joined")),
-        };
-        let req_bytes = data_enc.encode(&req).unwrap();
+    let server_meta = MetaInfo::default_server();
+    let data_enc = Encoder::negotiate(
+      &server_meta.encoders_config(),
+      &remote_meta.encoders_config(),
+    )
+    .unwrap();
+    let hs_bytes = hs_enc.encode(&server_meta).unwrap();
+    let req = Frame::Request {
+      id: "early-1".into(),
+      name: "greet".into(),
+      data: Some(json!("joined")),
+    };
+    let req_bytes = data_enc.encode(&req).unwrap();
 
-        // Concatenate handshake + first RPC frame in a SINGLE write.
-        let mut combined = encode_framed(&hs_bytes);
-        combined.extend_from_slice(&encode_framed(&req_bytes));
-        stream.write_all(&combined).await.unwrap();
-        stream.flush().await.unwrap();
+    // Concatenate handshake + first RPC frame in a SINGLE write.
+    let mut combined = encode_framed(&hs_bytes);
+    combined.extend_from_slice(&encode_framed(&req_bytes));
+    stream.write_all(&combined).await.unwrap();
+    stream.flush().await.unwrap();
 
-        // Expect client's response to the early RPC frame.
-        let resp_bytes = loop {
-            if let Some(frame) = dec.next_frame() {
-                break frame;
-            }
-            let n = stream.read(&mut buf).await.unwrap();
-            assert!(n > 0, "unexpected EOF waiting for early response");
-            dec.push(&buf[..n]);
-        };
-        let resp: Frame = data_enc.decode(&resp_bytes).unwrap();
-        assert_eq!(
-            resp,
-            Frame::Response {
-                id: "early-1".into(),
-                data: Some(json!("hi:joined")),
-            }
-        );
-    });
+    // Expect client's response to the early RPC frame.
+    let resp_bytes = loop {
+      if let Some(frame) = dec.next_frame() {
+        break frame;
+      }
+      let n = stream.read(&mut buf).await.unwrap();
+      assert!(n > 0, "unexpected EOF waiting for early response");
+      dec.push(&buf[..n]);
+    };
+    let resp: Frame = data_enc.decode(&resp_bytes).unwrap();
+    assert_eq!(
+      resp,
+      Frame::Response {
+        id: "early-1".into(),
+        data: Some(json!("hi:joined")),
+      }
+    );
+  });
 
-    let cli_handle = HandleMap::new();
-    cli_handle.set("greet", |params, _ep| async move {
-        Ok(json!(format!("hi:{}", params.as_str().unwrap_or(""))))
-    });
-    let client = SocketClient::from_defaults(cli_handle);
-    client.connect(&format!("tcp://{addr}")).await.unwrap();
-    server_task.await.unwrap();
-    client.close().await;
+  let cli_handle = HandleMap::new();
+  cli_handle.set("greet", |params, _ep| async move {
+    Ok(json!(format!("hi:{}", params.as_str().unwrap_or(""))))
+  });
+  let client = SocketClient::from_defaults(cli_handle);
+  client.connect(&format!("tcp://{addr}")).await.unwrap();
+  server_task.await.unwrap();
+  client.close().await;
 }
 
 #[tokio::test]
 async fn test_tcp_handshake_version_mismatch_rejected() {
-    let mut bad_meta = MetaInfo::default_server();
-    bad_meta.version = 99;
-    let opts = ConnectOptions::default().with_meta(bad_meta);
-    let server = SocketServer::new(HandleMap::new(), opts, None);
-    server.listen("tcp://127.0.0.1:0").await.unwrap();
-    let addr = server.local_addr().unwrap();
+  let mut bad_meta = MetaInfo::default_server();
+  bad_meta.version = 99;
+  let opts = ConnectOptions::default().with_meta(bad_meta);
+  let server = SocketServer::new(HandleMap::new(), opts, None);
+  server.listen("tcp://127.0.0.1:0").await.unwrap();
+  let addr = server.local_addr().unwrap();
 
-    let client = SocketClient::from_defaults(HandleMap::new());
-    let err = client.connect(&format!("tcp://{addr}")).await.unwrap_err();
-    assert_eq!(err.name, "ProtocolError");
-    server.close().await;
+  let client = SocketClient::from_defaults(HandleMap::new());
+  let err = client.connect(&format!("tcp://{addr}")).await.unwrap_err();
+  assert_eq!(err.name, "ProtocolError");
+  server.close().await;
 }
 
 #[tokio::test]
 async fn test_tcp_handshake_early_close_rejected() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server_task = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        drop(stream);
-    });
-    let client = SocketClient::from_defaults(HandleMap::new());
-    let err = client.connect(&format!("tcp://{addr}")).await.unwrap_err();
-    assert!(err.message.contains("closed") || err.name == "IoError" || err.name == "Error");
-    server_task.await.unwrap();
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap();
+  let server_task = tokio::spawn(async move {
+    let (stream, _) = listener.accept().await.unwrap();
+    drop(stream);
+  });
+  let client = SocketClient::from_defaults(HandleMap::new());
+  let err = client.connect(&format!("tcp://{addr}")).await.unwrap_err();
+  assert!(err.message.contains("closed") || err.name == "IoError" || err.name == "Error");
+  server_task.await.unwrap();
 }
 
 #[tokio::test]
 async fn test_tcp_overlapping_connect_rejected() {
-    let server = SocketServer::from_defaults(HandleMap::new());
-    server.listen("tcp://127.0.0.1:0").await.unwrap();
-    let addr = server.local_addr().unwrap();
+  let server = SocketServer::from_defaults(HandleMap::new());
+  server.listen("tcp://127.0.0.1:0").await.unwrap();
+  let addr = server.local_addr().unwrap();
 
-    let client = SocketClient::from_defaults(HandleMap::new());
-    client.connect(&format!("tcp://{addr}")).await.unwrap();
-    let err = client.connect(&format!("tcp://{addr}")).await.unwrap_err();
-    assert!(err.message.contains("already open"));
-    client.close().await;
-    server.close().await;
+  let client = SocketClient::from_defaults(HandleMap::new());
+  client.connect(&format!("tcp://{addr}")).await.unwrap();
+  let err = client.connect(&format!("tcp://{addr}")).await.unwrap_err();
+  assert!(err.message.contains("already open"));
+  client.close().await;
+  server.close().await;
 }
 
 #[tokio::test]
 async fn test_tcp_connection_limit_enforced() {
-    let server = SocketServer::new(HandleMap::new(), ConnectOptions::default(), Some(1));
-    server.listen("tcp://127.0.0.1:0").await.unwrap();
-    let addr = server.local_addr().unwrap();
+  let server = SocketServer::new(HandleMap::new(), ConnectOptions::default(), Some(1));
+  server.listen("tcp://127.0.0.1:0").await.unwrap();
+  let addr = server.local_addr().unwrap();
 
-    let c1 = SocketClient::from_defaults(HandleMap::new());
-    c1.connect(&format!("tcp://{addr}")).await.unwrap();
+  let c1 = SocketClient::from_defaults(HandleMap::new());
+  c1.connect(&format!("tcp://{addr}")).await.unwrap();
 
-    wait_until(Duration::from_secs(2), || server.client_count() == 1).await;
+  wait_until(Duration::from_secs(2), || server.client_count() == 1).await;
 
-    let c2 = SocketClient::from_defaults(HandleMap::new());
-    let res = c2.connect(&format!("tcp://{addr}")).await;
-    assert!(res.is_err());
+  let c2 = SocketClient::from_defaults(HandleMap::new());
+  let res = c2.connect(&format!("tcp://{addr}")).await;
+  assert!(res.is_err());
 
-    c1.close().await;
-    server.close().await;
+  c1.close().await;
+  server.close().await;
 }
 
 #[tokio::test]
 async fn test_tcp_retry_reuses_request_id_and_reply_cache() {
-    let executions = Arc::new(AtomicUsize::new(0));
-    let exec_c = Arc::clone(&executions);
-    let srv_handle = HandleMap::new();
-    srv_handle.set("charge", move |_p, _ep| {
-        let count = exec_c.fetch_add(1, Ordering::SeqCst) + 1;
-        async move { Ok(json!({ "count": count })) }
-    });
-    let server = SocketServer::from_defaults(srv_handle);
-    server.listen("tcp://127.0.0.1:0").await.unwrap();
-    let addr = server.local_addr().unwrap();
+  let executions = Arc::new(AtomicUsize::new(0));
+  let exec_c = Arc::clone(&executions);
+  let srv_handle = HandleMap::new();
+  srv_handle.set("charge", move |_p, _ep| {
+    let count = exec_c.fetch_add(1, Ordering::SeqCst) + 1;
+    async move { Ok(json!({ "count": count })) }
+  });
+  let server = SocketServer::from_defaults(srv_handle);
+  server.listen("tcp://127.0.0.1:0").await.unwrap();
+  let addr = server.local_addr().unwrap();
 
-    // Raw TCP peer sends the same request ID twice and verifies handler runs only once.
-    let mut stream = TcpStream::connect(addr).await.unwrap();
-    let hs_enc = Encoder::default_handshake();
-    let local_meta = MetaInfo::default_client();
-    write_framed(&mut stream, &hs_enc.encode(&local_meta).unwrap())
-        .await
-        .unwrap();
-
-    let mut dec = FrameDecoder::new();
-    let mut buf = [0u8; 4096];
-    let remote_meta: MetaInfo = loop {
-        if let Some(frame) = dec.next_frame() {
-            break hs_enc.decode(&frame).unwrap();
-        }
-        let n = stream.read(&mut buf).await.unwrap();
-        dec.push(&buf[..n]);
-    };
-    let enc = Encoder::negotiate(
-        &local_meta.encoders_config(),
-        &remote_meta.encoders_config(),
-    )
+  // Raw TCP peer sends the same request ID twice and verifies handler runs only once.
+  let mut stream = TcpStream::connect(addr).await.unwrap();
+  let hs_enc = Encoder::default_handshake();
+  let local_meta = MetaInfo::default_client();
+  write_framed(&mut stream, &hs_enc.encode(&local_meta).unwrap())
+    .await
     .unwrap();
 
-    let req = Frame::Request {
-        id: "dup-id-1".into(),
-        name: "charge".into(),
-        data: None,
-    };
-    let req_bytes = enc.encode(&req).unwrap();
-    write_framed(&mut stream, &req_bytes).await.unwrap();
-    let r1: Frame = loop {
-        if let Some(frame) = dec.next_frame() {
-            break enc.decode(&frame).unwrap();
-        }
-        let n = stream.read(&mut buf).await.unwrap();
-        dec.push(&buf[..n]);
-    };
+  let mut dec = FrameDecoder::new();
+  let mut buf = [0u8; 4096];
+  let remote_meta: MetaInfo = loop {
+    if let Some(frame) = dec.next_frame() {
+      break hs_enc.decode(&frame).unwrap();
+    }
+    let n = stream.read(&mut buf).await.unwrap();
+    dec.push(&buf[..n]);
+  };
+  let enc = Encoder::negotiate(
+    &local_meta.encoders_config(),
+    &remote_meta.encoders_config(),
+  )
+  .unwrap();
 
-    // Retry with identical ID.
-    write_framed(&mut stream, &req_bytes).await.unwrap();
-    let r2: Frame = loop {
-        if let Some(frame) = dec.next_frame() {
-            break enc.decode(&frame).unwrap();
-        }
-        let n = stream.read(&mut buf).await.unwrap();
-        dec.push(&buf[..n]);
-    };
-    assert_eq!(r1, r2);
-    assert_eq!(executions.load(Ordering::SeqCst), 1);
+  let req = Frame::Request {
+    id: "dup-id-1".into(),
+    name: "charge".into(),
+    data: None,
+  };
+  let req_bytes = enc.encode(&req).unwrap();
+  write_framed(&mut stream, &req_bytes).await.unwrap();
+  let r1: Frame = loop {
+    if let Some(frame) = dec.next_frame() {
+      break enc.decode(&frame).unwrap();
+    }
+    let n = stream.read(&mut buf).await.unwrap();
+    dec.push(&buf[..n]);
+  };
 
-    drop(stream);
-    server.close().await;
+  // Retry with identical ID.
+  write_framed(&mut stream, &req_bytes).await.unwrap();
+  let r2: Frame = loop {
+    if let Some(frame) = dec.next_frame() {
+      break enc.decode(&frame).unwrap();
+    }
+    let n = stream.read(&mut buf).await.unwrap();
+    dec.push(&buf[..n]);
+  };
+  assert_eq!(r1, r2);
+  assert_eq!(executions.load(Ordering::SeqCst), 1);
+
+  drop(stream);
+  server.close().await;
 }
 
 #[tokio::test]
 async fn test_tcp_ack_wait_override_and_no_head_of_line_blocking() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let slow_received = Arc::new(tokio::sync::Notify::new());
-    let slow_received_srv = Arc::clone(&slow_received);
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap();
+  let slow_received = Arc::new(tokio::sync::Notify::new());
+  let slow_received_srv = Arc::clone(&slow_received);
 
-    let server_task = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let hs_enc = Encoder::default_handshake();
-        let mut dec = FrameDecoder::new();
-        let mut buf = [0u8; 4096];
-        let remote_meta: MetaInfo = loop {
-            if let Some(frame) = dec.next_frame() {
-                break hs_enc.decode(&frame).unwrap();
-            }
-            let n = stream.read(&mut buf).await.unwrap();
-            dec.push(&buf[..n]);
-        };
-        let server_meta = MetaInfo::default_server();
-        let enc = Encoder::negotiate(
-            &server_meta.encoders_config(),
-            &remote_meta.encoders_config(),
-        )
-        .unwrap();
-        write_framed(&mut stream, &hs_enc.encode(&server_meta).unwrap())
-            .await
-            .unwrap();
+  let server_task = tokio::spawn(async move {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let hs_enc = Encoder::default_handshake();
+    let mut dec = FrameDecoder::new();
+    let mut buf = [0u8; 4096];
+    let remote_meta: MetaInfo = loop {
+      if let Some(frame) = dec.next_frame() {
+        break hs_enc.decode(&frame).unwrap();
+      }
+      let n = stream.read(&mut buf).await.unwrap();
+      dec.push(&buf[..n]);
+    };
+    let server_meta = MetaInfo::default_server();
+    let enc = Encoder::negotiate(
+      &server_meta.encoders_config(),
+      &remote_meta.encoders_config(),
+    )
+    .unwrap();
+    write_framed(&mut stream, &hs_enc.encode(&server_meta).unwrap())
+      .await
+      .unwrap();
 
-        // Receive first request ("slow"), reply with Async ACK (time = 2s).
-        let slow_id = loop {
-            if let Some(frame) = dec.next_frame()
-                && let Frame::Request { id, name, .. } = enc.decode(&frame).unwrap()
-            {
-                assert_eq!(name, "slow");
-                break id;
-            }
-            let n = stream.read(&mut buf).await.unwrap();
-            dec.push(&buf[..n]);
-        };
-        let ack = Frame::Async {
-            id: slow_id.clone(),
-            time: Some(2.0),
-        };
-        write_framed(&mut stream, &enc.encode(&ack).unwrap())
-            .await
-            .unwrap();
-        slow_received_srv.notify_one();
+    // Receive first request ("slow"), reply with Async ACK (time = 2s).
+    let slow_id = loop {
+      if let Some(frame) = dec.next_frame()
+        && let Frame::Request { id, name, .. } = enc.decode(&frame).unwrap()
+      {
+        assert_eq!(name, "slow");
+        break id;
+      }
+      let n = stream.read(&mut buf).await.unwrap();
+      dec.push(&buf[..n]);
+    };
+    let ack = Frame::Async {
+      id: slow_id.clone(),
+      time: Some(2.0),
+    };
+    write_framed(&mut stream, &enc.encode(&ack).unwrap())
+      .await
+      .unwrap();
+    slow_received_srv.notify_one();
 
-        // Because ACK released the in_flight slot, "fast" must arrive immediately!
-        let fast_id = loop {
-            if let Some(frame) = dec.next_frame()
-                && let Frame::Request { id, name, .. } = enc.decode(&frame).unwrap()
-            {
-                assert_eq!(name, "fast");
-                break id;
-            }
-            let n = stream.read(&mut buf).await.unwrap();
-            dec.push(&buf[..n]);
-        };
-        let fast_resp = Frame::Response {
-            id: fast_id,
-            data: Some(json!("fast-ok")),
-        };
-        write_framed(&mut stream, &enc.encode(&fast_resp).unwrap())
-            .await
-            .unwrap();
+    // Because ACK released the in_flight slot, "fast" must arrive immediately!
+    let fast_id = loop {
+      if let Some(frame) = dec.next_frame()
+        && let Frame::Request { id, name, .. } = enc.decode(&frame).unwrap()
+      {
+        assert_eq!(name, "fast");
+        break id;
+      }
+      let n = stream.read(&mut buf).await.unwrap();
+      dec.push(&buf[..n]);
+    };
+    let fast_resp = Frame::Response {
+      id: fast_id,
+      data: Some(json!("fast-ok")),
+    };
+    write_framed(&mut stream, &enc.encode(&fast_resp).unwrap())
+      .await
+      .unwrap();
 
-        // Wait longer than client's send timeout (120ms) to confirm ACK postponed retry deadline.
-        tokio::time::sleep(Duration::from_millis(220)).await;
-        let slow_resp = Frame::Response {
-            id: slow_id,
-            data: Some(json!("slow-ok")),
-        };
-        write_framed(&mut stream, &enc.encode(&slow_resp).unwrap())
-            .await
-            .unwrap();
-    });
+    // Wait longer than client's send timeout (120ms) to confirm ACK postponed retry deadline.
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    let slow_resp = Frame::Response {
+      id: slow_id,
+      data: Some(json!("slow-ok")),
+    };
+    write_framed(&mut stream, &enc.encode(&slow_resp).unwrap())
+      .await
+      .unwrap();
+  });
 
-    let opts = ConnectOptions::default().with_timeout(TimeoutConfig {
-        send: Duration::from_millis(120),
-        wait: Duration::from_secs(2),
-        idle: Duration::from_secs(60),
-        retry: 0,
-    });
-    let client = SocketClient::new(HandleMap::new(), opts);
-    client.connect(&format!("tcp://{addr}")).await.unwrap();
+  let opts = ConnectOptions::default().with_timeout(TimeoutConfig {
+    send: Duration::from_millis(120),
+    wait: Duration::from_secs(2),
+    idle: Duration::from_secs(60),
+    retry: 0,
+  });
+  let client = SocketClient::new(HandleMap::new(), opts);
+  client.connect(&format!("tcp://{addr}")).await.unwrap();
 
-    let c1 = Arc::clone(&client);
-    let slow_task = tokio::spawn(async move { c1.request_raw("slow", Value::Null).await });
-    slow_received.notified().await;
-    let fast_res = client.request_raw("fast", Value::Null).await.unwrap();
-    assert_eq!(fast_res, json!("fast-ok"));
+  let c1 = Arc::clone(&client);
+  let slow_task = tokio::spawn(async move { c1.request_raw("slow", Value::Null).await });
+  slow_received.notified().await;
+  let fast_res = client.request_raw("fast", Value::Null).await.unwrap();
+  assert_eq!(fast_res, json!("fast-ok"));
 
-    let slow_res = slow_task.await.unwrap().unwrap();
-    assert_eq!(slow_res, json!("slow-ok"));
+  let slow_res = slow_task.await.unwrap().unwrap();
+  assert_eq!(slow_res, json!("slow-ok"));
 
-    server_task.await.unwrap();
-    client.close().await;
+  server_task.await.unwrap();
+  client.close().await;
 }
 
 #[tokio::test]
 async fn test_tcp_reconnect_isolates_pending_calls_and_close_cancels() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let calls_c = Arc::clone(&calls);
-    let srv_handle = HandleMap::new();
-    srv_handle.set("ping", move |_p, _ep| {
-        calls_c.fetch_add(1, Ordering::SeqCst);
-        async move {
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            Ok(json!("pong"))
-        }
-    });
-    let server = SocketServer::from_defaults(srv_handle);
-    server.listen("tcp://127.0.0.1:0").await.unwrap();
-    let addr = server.local_addr().unwrap();
-
-    let client = SocketClient::from_defaults(HandleMap::new());
-    client
-        .connect_with_reconnect(&format!("tcp://{addr}"), Duration::from_millis(50))
-        .unwrap();
-
-    for _ in 0..40 {
-        if client.is_open() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+  let calls = Arc::new(AtomicUsize::new(0));
+  let calls_c = Arc::clone(&calls);
+  let srv_handle = HandleMap::new();
+  srv_handle.set("ping", move |_p, _ep| {
+    calls_c.fetch_add(1, Ordering::SeqCst);
+    async move {
+      tokio::time::sleep(Duration::from_millis(120)).await;
+      Ok(json!("pong"))
     }
-    assert!(client.is_open());
+  });
+  let server = SocketServer::from_defaults(srv_handle);
+  server.listen("tcp://127.0.0.1:0").await.unwrap();
+  let addr = server.local_addr().unwrap();
 
-    let c1 = Arc::clone(&client);
-    let pending = tokio::spawn(async move { c1.request_raw("ping", Value::Null).await });
-    tokio::time::sleep(Duration::from_millis(20)).await;
+  let client = SocketClient::from_defaults(HandleMap::new());
+  client
+    .connect_with_reconnect(&format!("tcp://{addr}"), Duration::from_millis(50))
+    .unwrap();
 
-    // Close client cancels reconnect and rejects pending call without replay.
-    client.close().await;
-    let res = pending.await.unwrap();
-    assert!(res.is_err());
-    assert!(!client.is_open());
+  for _ in 0..40 {
+    if client.is_open() {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+  }
+  assert!(client.is_open());
 
-    server.close().await;
+  let c1 = Arc::clone(&client);
+  let pending = tokio::spawn(async move { c1.request_raw("ping", Value::Null).await });
+  tokio::time::sleep(Duration::from_millis(20)).await;
+
+  // Close client cancels reconnect and rejects pending call without replay.
+  client.close().await;
+  let res = pending.await.unwrap();
+  assert!(res.is_err());
+  assert!(!client.is_open());
+
+  server.close().await;
 }
 
 #[tokio::test]
 async fn test_tcp_server_shutdown_closes_active_and_handshaking() {
-    let server = SocketServer::from_defaults(HandleMap::new());
-    server.listen("tcp://127.0.0.1:0").await.unwrap();
-    let addr = server.local_addr().unwrap();
+  let server = SocketServer::from_defaults(HandleMap::new());
+  server.listen("tcp://127.0.0.1:0").await.unwrap();
+  let addr = server.local_addr().unwrap();
 
-    let client = SocketClient::from_defaults(HandleMap::new());
-    client.connect(&format!("tcp://{addr}")).await.unwrap();
+  let client = SocketClient::from_defaults(HandleMap::new());
+  client.connect(&format!("tcp://{addr}")).await.unwrap();
 
-    // Open a raw TCP socket that never sends handshake metadata.
-    let _stuck = TcpStream::connect(addr).await.unwrap();
-    wait_until(Duration::from_secs(2), || {
-        server.handshaking_count() == 1 && server.client_count() == 1
-    })
-    .await;
+  // Open a raw TCP socket that never sends handshake metadata.
+  let _stuck = TcpStream::connect(addr).await.unwrap();
+  wait_until(Duration::from_secs(2), || {
+    server.handshaking_count() == 1 && server.client_count() == 1
+  })
+  .await;
 
-    tokio::time::timeout(Duration::from_secs(2), server.close())
-        .await
-        .expect("server close should not hang");
-    assert_eq!(server.client_count(), 0);
-    assert_eq!(server.handshaking_count(), 0);
-    client.close().await;
+  tokio::time::timeout(Duration::from_secs(2), server.close())
+    .await
+    .expect("server close should not hang");
+  assert_eq!(server.client_count(), 0);
+  assert_eq!(server.handshaking_count(), 0);
+  client.close().await;
 }
 
 #[tokio::test]
 async fn test_websocket_bidirectional_rpc_and_shutdown() {
-    let srv_handle = HandleMap::new();
-    srv_handle.set("mul", |params, ep| async move {
-        let a = params["a"].as_i64().unwrap_or(0);
-        let b = params["b"].as_i64().unwrap_or(0);
-        let offset = ep.request_raw("offset", Value::Null).await?;
-        Ok(json!(a * b + offset.as_i64().unwrap_or(0)))
-    });
-    let server = WsServer::from_defaults(srv_handle);
-    let addr = server.listen("127.0.0.1:0").await.unwrap();
+  let srv_handle = HandleMap::new();
+  srv_handle.set("mul", |params, ep| async move {
+    let a = params["a"].as_i64().unwrap_or(0);
+    let b = params["b"].as_i64().unwrap_or(0);
+    let offset = ep.request_raw("offset", Value::Null).await?;
+    Ok(json!(a * b + offset.as_i64().unwrap_or(0)))
+  });
+  let server = WsServer::from_defaults(srv_handle);
+  let addr = server.listen("127.0.0.1:0").await.unwrap();
 
-    let cli_handle = HandleMap::new();
-    cli_handle.set("offset", |_p, _ep| async move { Ok(json!(3)) });
-    let client = WsClient::from_defaults(cli_handle);
-    client.connect(&format!("ws://{addr}")).await.unwrap();
+  let cli_handle = HandleMap::new();
+  cli_handle.set("offset", |_p, _ep| async move { Ok(json!(3)) });
+  let client = WsClient::from_defaults(cli_handle);
+  client.connect(&format!("ws://{addr}")).await.unwrap();
 
-    let res = client
-        .request_raw("mul", json!({ "a": 6, "b": 7 }))
-        .await
-        .unwrap();
-    assert_eq!(res, json!(45));
+  let res = client
+    .request_raw("mul", json!({ "a": 6, "b": 7 }))
+    .await
+    .unwrap();
+  assert_eq!(res, json!(45));
 
-    let clients = server.clients();
-    assert_eq!(clients.len(), 1);
-    assert_eq!(
-        clients[0].request("offset", Value::Null).await.unwrap(),
-        json!(3)
-    );
+  let clients = server.clients();
+  assert_eq!(clients.len(), 1);
+  assert_eq!(
+    clients[0].request("offset", Value::Null).await.unwrap(),
+    json!(3)
+  );
 
-    client.close().await;
-    server.close().await;
+  client.close().await;
+  server.close().await;
 }
 
 #[tokio::test]
 async fn test_websocket_handshake_mismatch_and_reconnect_cancel() {
-    let mut bad_meta = MetaInfo::default_server();
-    bad_meta.version = 2;
-    let opts = ConnectOptions::default().with_meta(bad_meta);
-    let server = WsServer::new(HandleMap::new(), opts, None);
-    let addr = server.listen("127.0.0.1:0").await.unwrap();
+  let mut bad_meta = MetaInfo::default_server();
+  bad_meta.version = 2;
+  let opts = ConnectOptions::default().with_meta(bad_meta);
+  let server = WsServer::new(HandleMap::new(), opts, None);
+  let addr = server.listen("127.0.0.1:0").await.unwrap();
 
-    let client = WsClient::from_defaults(HandleMap::new());
-    let err = client.connect(&format!("ws://{addr}")).await.unwrap_err();
-    assert_eq!(err.name, "ProtocolError");
+  let client = WsClient::from_defaults(HandleMap::new());
+  let err = client.connect(&format!("ws://{addr}")).await.unwrap_err();
+  assert_eq!(err.name, "ProtocolError");
 
-    // Reconnect attempt should be cancelled cleanly by close().
-    let client2 = WsClient::from_defaults(HandleMap::new());
-    client2
-        .connect_with_reconnect(&format!("ws://{addr}"), Duration::from_millis(50))
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    client2.close().await;
-    assert!(!client2.is_open());
+  // Reconnect attempt should be cancelled cleanly by close().
+  let client2 = WsClient::from_defaults(HandleMap::new());
+  client2
+    .connect_with_reconnect(&format!("ws://{addr}"), Duration::from_millis(50))
+    .unwrap();
+  tokio::time::sleep(Duration::from_millis(20)).await;
+  client2.close().await;
+  assert!(!client2.is_open());
 
-    server.close().await;
+  server.close().await;
 }
 
 #[tokio::test]
 async fn test_http_json_get_post_and_error_statuses() {
-    let handle = HandleMap::new();
-    handle.set("hello", |params, _ep| async move {
-        Ok(json!({ "hello": params }))
-    });
-    handle.set("fail", |_params, _ep| async move {
-        Err(PhiliaError::new("CustomError", "nope"))
-    });
-    let server = HttpRpcServer::from_defaults(handle);
-    let addr = server.start("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{addr}");
+  let handle = HandleMap::new();
+  handle.set("hello", |params, _ep| async move {
+    Ok(json!({ "hello": params }))
+  });
+  handle.set("fail", |_params, _ep| async move {
+    Err(PhiliaError::new("CustomError", "nope"))
+  });
+  let server = HttpRpcServer::from_defaults(handle);
+  let addr = server.start("127.0.0.1:0").await.unwrap();
+  let base = format!("http://{addr}");
 
-    let raw = reqwest::Client::new();
-    // GET
-    let resp = raw.get(format!("{base}/hello")).send().await.unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: Value = resp.json().await.unwrap();
-    assert_eq!(body, json!({ "hello": null }));
+  let raw = reqwest::Client::new();
+  // GET
+  let resp = raw.get(format!("{base}/hello")).send().await.unwrap();
+  assert_eq!(resp.status(), 200);
+  let body: Value = resp.json().await.unwrap();
+  assert_eq!(body, json!({ "hello": null }));
 
-    // 405 Method Not Allowed on PUT
-    let resp = raw.put(format!("{base}/hello")).send().await.unwrap();
-    assert_eq!(resp.status(), 405);
+  // 405 Method Not Allowed on PUT
+  let resp = raw.put(format!("{base}/hello")).send().await.unwrap();
+  assert_eq!(resp.status(), 405);
 
-    // 404 Not Found on missing handler
-    let resp = raw
-        .post(format!("{base}/missing"))
-        .body("{}")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 404);
+  // 404 Not Found on missing handler
+  let resp = raw
+    .post(format!("{base}/missing"))
+    .body("{}")
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(resp.status(), 404);
 
-    // 400 Bad Request on invalid JSON
-    let resp = raw
-        .post(format!("{base}/hello"))
-        .header("content-type", "application/json")
-        .body("{bad")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 400);
+  // 400 Bad Request on invalid JSON
+  let resp = raw
+    .post(format!("{base}/hello"))
+    .header("content-type", "application/json")
+    .body("{bad")
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(resp.status(), 400);
 
-    // 400 Bad Request on unsupported Content-Encoding
-    let resp = raw
-        .post(format!("{base}/hello"))
-        .header("content-encoding", "brotli-fake")
-        .body("abc")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 400);
+  // 400 Bad Request on unsupported Content-Encoding
+  let resp = raw
+    .post(format!("{base}/hello"))
+    .header("content-encoding", "brotli-fake")
+    .body("abc")
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(resp.status(), 400);
 
-    // 500 on handler error
-    let client = HttpRpcClient::new(&base);
-    let err = client.request_raw("fail", Value::Null).await.unwrap_err();
-    assert_eq!(err.name, "CustomError");
-    assert_eq!(err.message, "nope");
+  // 500 on handler error
+  let client = HttpRpcClient::new(&base);
+  let err = client.request_raw("fail", Value::Null).await.unwrap_err();
+  assert_eq!(err.name, "CustomError");
+  assert_eq!(err.message, "nope");
 
-    // POST JSON
-    let ok = client.request_raw("hello", json!("world")).await.unwrap();
-    assert_eq!(ok, json!({ "hello": "world" }));
+  // POST JSON
+  let ok = client.request_raw("hello", json!("world")).await.unwrap();
+  assert_eq!(ok, json!({ "hello": "world" }));
 
-    server.stop().await;
+  server.stop().await;
 }
 
 #[tokio::test]
 async fn test_http_msgpack_and_gzip_and_zstd() {
-    let handle = HandleMap::new();
-    handle.set("echo", |params, _ep| async move { Ok(params) });
-    let server = HttpRpcServer::from_defaults(handle);
-    let addr = server.start("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{addr}");
+  let handle = HandleMap::new();
+  handle.set("echo", |params, _ep| async move { Ok(params) });
+  let server = HttpRpcServer::from_defaults(handle);
+  let addr = server.start("127.0.0.1:0").await.unwrap();
+  let base = format!("http://{addr}");
 
-    let payload = json!({ "nested": { "arr": [1, 2, 3] }, "text": "compression-test" });
+  let payload = json!({ "nested": { "arr": [1, 2, 3] }, "text": "compression-test" });
 
-    // MsgPack + no compression
-    let mp = HttpRpcClient::new(&base).with_msgpack(true);
-    assert_eq!(
-        mp.request_raw("echo", payload.clone()).await.unwrap(),
-        payload
-    );
+  // MsgPack + no compression
+  let mp = HttpRpcClient::new(&base).with_msgpack(true);
+  assert_eq!(
+    mp.request_raw("echo", payload.clone()).await.unwrap(),
+    payload
+  );
 
-    // MsgPack + gzip
-    let mp_gz = HttpRpcClient::new(&base)
-        .with_msgpack(true)
-        .with_compress(Some("gzip"));
-    assert_eq!(
-        mp_gz.request_raw("echo", payload.clone()).await.unwrap(),
-        payload
-    );
+  // MsgPack + gzip
+  let mp_gz = HttpRpcClient::new(&base)
+    .with_msgpack(true)
+    .with_compress(Some("gzip"));
+  assert_eq!(
+    mp_gz.request_raw("echo", payload.clone()).await.unwrap(),
+    payload
+  );
 
-    // JSON + zstd
-    let json_zstd = HttpRpcClient::new(&base).with_compress(Some("zstd"));
-    assert_eq!(
-        json_zstd
-            .request_raw("echo", payload.clone())
-            .await
-            .unwrap(),
-        payload
-    );
+  // JSON + zstd
+  let json_zstd = HttpRpcClient::new(&base).with_compress(Some("zstd"));
+  assert_eq!(
+    json_zstd
+      .request_raw("echo", payload.clone())
+      .await
+      .unwrap(),
+    payload
+  );
 
-    // Case-insensitive MsgPack with media-type parameter
-    let raw = reqwest::Client::new();
-    let req_bytes = Codec::MsgPack.encode(&payload).unwrap();
-    let resp = raw
-        .post(format!("{base}/echo"))
-        .header("content-type", "Application/VND.MsgPack; charset=utf-8")
-        .body(req_bytes)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let resp_bytes = resp.bytes().await.unwrap();
-    let decoded: Value = Codec::MsgPack.decode(&resp_bytes).unwrap();
-    assert_eq!(decoded, payload);
+  // Case-insensitive MsgPack with media-type parameter
+  let raw = reqwest::Client::new();
+  let req_bytes = Codec::MsgPack.encode(&payload).unwrap();
+  let resp = raw
+    .post(format!("{base}/echo"))
+    .header("content-type", "Application/VND.MsgPack; charset=utf-8")
+    .body(req_bytes)
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(resp.status(), 200);
+  let resp_bytes = resp.bytes().await.unwrap();
+  let decoded: Value = Codec::MsgPack.decode(&resp_bytes).unwrap();
+  assert_eq!(decoded, payload);
 
-    server.stop().await;
+  server.stop().await;
 }
 
 #[tokio::test]
 async fn test_http_async_202_polling_and_shared_inflight_and_ttl() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let calls_c = Arc::clone(&calls);
-    let first_gate = Arc::new(tokio::sync::Notify::new());
-    let first_gate_handler = Arc::clone(&first_gate);
-    let handle = HandleMap::new().with_async_threshold(Duration::from_millis(15));
-    handle.set("job", move |params, _ep| {
-        let count = calls_c.fetch_add(1, Ordering::SeqCst) + 1;
-        let gate = Arc::clone(&first_gate_handler);
-        async move {
-            if count == 1 {
-                gate.notified().await;
-            } else {
-                tokio::time::sleep(Duration::from_millis(40)).await;
-            }
-            Ok(json!({ "count": count, "input": params }))
-        }
-    });
+  let calls = Arc::new(AtomicUsize::new(0));
+  let calls_c = Arc::clone(&calls);
+  let first_gate = Arc::new(tokio::sync::Notify::new());
+  let first_gate_handler = Arc::clone(&first_gate);
+  let handle = HandleMap::new().with_async_threshold(Duration::from_millis(15));
+  handle.set("job", move |params, _ep| {
+    let count = calls_c.fetch_add(1, Ordering::SeqCst) + 1;
+    let gate = Arc::clone(&first_gate_handler);
+    async move {
+      if count == 1 {
+        gate.notified().await;
+      } else {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+      }
+      Ok(json!({ "count": count, "input": params }))
+    }
+  });
 
-    let server = HttpRpcServer::new(handle, Duration::from_millis(120));
-    let addr = server.start("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{addr}");
+  let server = HttpRpcServer::new(handle, Duration::from_millis(120));
+  let addr = server.start("127.0.0.1:0").await.unwrap();
+  let base = format!("http://{addr}");
 
-    // First verify raw 202 Accepted is returned for ?id=...&async while handler waits on gate.
-    let raw = reqwest::Client::new();
-    let first = raw
-        .post(format!("{base}/job?id=shared-1&async"))
-        .header("content-type", "application/json")
-        .body(r#""task""#)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(first.status(), 202);
+  // First verify raw 202 Accepted is returned for ?id=...&async while handler waits on gate.
+  let raw = reqwest::Client::new();
+  let first = raw
+    .post(format!("{base}/job?id=shared-1&async"))
+    .header("content-type", "application/json")
+    .body(r#""task""#)
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(first.status(), 202);
 
-    // Release gate after polling starts so concurrent client observes in-flight -> 200 completion.
-    let release_task = tokio::spawn({
-        let gate = Arc::clone(&first_gate);
-        async move {
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            gate.notify_waiters();
-        }
-    });
-    let client = HttpRpcClient::new(&base).with_async_polling(true, Duration::from_millis(15));
-    let res = client
-        .call_with_id("job", json!("task"), "shared-1")
-        .await
-        .unwrap();
-    release_task.await.unwrap();
-    assert_eq!(res, json!({ "count": 1, "input": "task" }));
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+  // Release gate after polling starts so concurrent client observes in-flight -> 200 completion.
+  let release_task = tokio::spawn({
+    let gate = Arc::clone(&first_gate);
+    async move {
+      tokio::time::sleep(Duration::from_millis(30)).await;
+      gate.notify_waiters();
+    }
+  });
+  let client = HttpRpcClient::new(&base).with_async_polling(true, Duration::from_millis(15));
+  let res = client
+    .call_with_id("job", json!("task"), "shared-1")
+    .await
+    .unwrap();
+  release_task.await.unwrap();
+  assert_eq!(res, json!({ "count": 1, "input": "task" }));
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    // Immediate repeat hits cache.
-    let cached = client
-        .call_with_id("job", json!("task"), "shared-1")
-        .await
-        .unwrap();
-    assert_eq!(cached, json!({ "count": 1, "input": "task" }));
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+  // Immediate repeat hits cache.
+  let cached = client
+    .call_with_id("job", json!("task"), "shared-1")
+    .await
+    .unwrap();
+  assert_eq!(cached, json!({ "count": 1, "input": "task" }));
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    // After idle TTL expires, same ID re-executes.
-    tokio::time::sleep(Duration::from_millis(220)).await;
-    let fresh = client
-        .call_with_id("job", json!("task"), "shared-1")
-        .await
-        .unwrap();
-    assert_eq!(fresh, json!({ "count": 2, "input": "task" }));
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+  // After idle TTL expires, same ID re-executes.
+  tokio::time::sleep(Duration::from_millis(220)).await;
+  let fresh = client
+    .call_with_id("job", json!("task"), "shared-1")
+    .await
+    .unwrap();
+  assert_eq!(fresh, json!({ "count": 2, "input": "task" }));
+  assert_eq!(calls.load(Ordering::SeqCst), 2);
 
-    server.stop().await;
+  server.stop().await;
 }

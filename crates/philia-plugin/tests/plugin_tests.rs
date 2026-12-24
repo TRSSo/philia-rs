@@ -6,11 +6,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use philia_plugin::{
-    BaseContext, CommandConfig, CommandMatcher, HookOptions, HookRegistry, Plugin, PluginAppConfig,
-    PluginAppHost, PluginBuilder, PluginContext, PluginManager, extract_text_message,
+  BaseContext, CommandConfig, CommandMatcher, HookOptions, HookRegistry, Plugin, PluginAppConfig,
+  PluginAppHost, PluginBuilder, PluginContext, PluginManager, extract_text_message,
 };
 use philia_protocol::types::{
-    GroupInfo, MessageSegment, PhiliaApi, PhiliaEvent, SelfInfo, SendMsgResponse, UserInfo,
+  GroupInfo, MessageSegment, PhiliaApi, PhiliaEvent, SelfInfo, SendMsgResponse, UserInfo,
 };
 use philia_util::{PhiliaError, Result};
 use regex::Regex;
@@ -18,713 +18,737 @@ use tokio::sync::Mutex;
 
 #[derive(Default)]
 struct MockApi {
-    sent: Mutex<Vec<(String, String, Vec<MessageSegment>)>>,
-    requests: Mutex<Vec<(String, bool, Option<String>, bool)>>,
+  sent: Mutex<Vec<(String, String, Vec<MessageSegment>)>>,
+  requests: Mutex<Vec<(String, bool, Option<String>, bool)>>,
 }
 
 #[async_trait]
 impl PhiliaApi for MockApi {
-    async fn send_msg(
-        &self,
-        scene: &str,
-        id: &str,
-        data: Vec<MessageSegment>,
-    ) -> Result<SendMsgResponse> {
-        self.sent
-            .lock()
-            .await
-            .push((scene.to_string(), id.to_string(), data));
-        Ok(SendMsgResponse {
-            id: "msg-1".to_string(),
-            time: 1000,
-            file_id: None,
-            raw: None,
-        })
-    }
+  async fn send_msg(
+    &self,
+    scene: &str,
+    id: &str,
+    data: Vec<MessageSegment>,
+  ) -> Result<SendMsgResponse> {
+    self
+      .sent
+      .lock()
+      .await
+      .push((scene.to_string(), id.to_string(), data));
+    Ok(SendMsgResponse {
+      id: "msg-1".to_string(),
+      time: 1000,
+      file_id: None,
+      raw: None,
+    })
+  }
 
-    async fn set_request(
-        &self,
-        id: &str,
-        result: bool,
-        reason: Option<&str>,
-        block: bool,
-    ) -> Result<()> {
-        self.requests.lock().await.push((
-            id.to_string(),
-            result,
-            reason.map(ToString::to_string),
-            block,
-        ));
-        Ok(())
-    }
+  async fn set_request(
+    &self,
+    id: &str,
+    result: bool,
+    reason: Option<&str>,
+    block: bool,
+  ) -> Result<()> {
+    self.requests.lock().await.push((
+      id.to_string(),
+      result,
+      reason.map(ToString::to_string),
+      block,
+    ));
+    Ok(())
+  }
 }
 
 fn make_event(
-    event_type: &str,
-    scene: &str,
-    uid: &str,
-    gid: Option<&str>,
-    text: &str,
+  event_type: &str,
+  scene: &str,
+  uid: &str,
+  gid: Option<&str>,
+  text: &str,
 ) -> PhiliaEvent {
-    PhiliaEvent {
-        id: "ev-1".to_string(),
-        event_type: event_type.to_string(),
-        scene: scene.to_string(),
-        time: 1000,
-        user: UserInfo {
-            id: uid.to_string(),
-            name: "Alice".to_string(),
-            ..Default::default()
-        },
-        member: None,
-        group: gid.map(|g| GroupInfo {
-            id: g.to_string(),
-            name: "Group".to_string(),
-            ..Default::default()
-        }),
-        message: Some(vec![MessageSegment::text(text)]),
-        summary: None,
-        is_self: None,
-        is_self_target: None,
-        message_id: None,
-        reason: None,
-        state: None,
-        target: None,
-        operator: None,
-        invitor: None,
-        file: None,
-        reaction: None,
-        change: None,
-        raw: None,
-    }
+  PhiliaEvent {
+    id: "ev-1".to_string(),
+    event_type: event_type.to_string(),
+    scene: scene.to_string(),
+    time: 1000,
+    user: UserInfo {
+      id: uid.to_string(),
+      name: "Alice".to_string(),
+      ..Default::default()
+    },
+    member: None,
+    group: gid.map(|g| GroupInfo {
+      id: g.to_string(),
+      name: "Group".to_string(),
+      ..Default::default()
+    }),
+    message: Some(vec![MessageSegment::text(text)]),
+    summary: None,
+    is_self: None,
+    is_self_target: None,
+    message_id: None,
+    reason: None,
+    state: None,
+    target: None,
+    operator: None,
+    invitor: None,
+    file: None,
+    reaction: None,
+    change: None,
+    raw: None,
+  }
 }
 
 fn make_self() -> SelfInfo {
-    SelfInfo {
-        id: "bot-1".to_string(),
-        name: "Bot".to_string(),
-        ..Default::default()
-    }
+  SelfInfo {
+    id: "bot-1".to_string(),
+    name: "Bot".to_string(),
+    ..Default::default()
+  }
 }
 
 #[tokio::test]
 async fn test_reply_routes_group_message_to_group() {
-    let api = Arc::new(MockApi::default());
-    let hooks = HookRegistry::new();
-    let ev = make_event("message", "group", "u1", Some("g42"), "hi");
-    let ctx = PluginContext::new(ev, "test", make_self(), api.clone(), hooks);
+  let api = Arc::new(MockApi::default());
+  let hooks = HookRegistry::new();
+  let ev = make_event("message", "group", "u1", Some("g42"), "hi");
+  let ctx = PluginContext::new(ev, "test", make_self(), api.clone(), hooks);
 
-    ctx.reply(vec![MessageSegment::text("pong")]).await.unwrap();
-    let sent = api.sent.lock().await;
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].0, "group");
-    assert_eq!(sent[0].1, "g42");
+  ctx.reply(vec![MessageSegment::text("pong")]).await.unwrap();
+  let sent = api.sent.lock().await;
+  assert_eq!(sent.len(), 1);
+  assert_eq!(sent[0].0, "group");
+  assert_eq!(sent[0].1, "g42");
 }
 
 #[tokio::test]
 async fn test_reply_routes_private_message_to_user() {
-    let api = Arc::new(MockApi::default());
-    let hooks = HookRegistry::new();
-    let ev = make_event("message", "user", "u1", None, "hi");
-    let ctx = PluginContext::new(ev, "test", make_self(), api.clone(), hooks);
+  let api = Arc::new(MockApi::default());
+  let hooks = HookRegistry::new();
+  let ev = make_event("message", "user", "u1", None, "hi");
+  let ctx = PluginContext::new(ev, "test", make_self(), api.clone(), hooks);
 
-    ctx.reply(vec![MessageSegment::text("hello")])
-        .await
-        .unwrap();
-    let sent = api.sent.lock().await;
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].0, "user");
-    assert_eq!(sent[0].1, "u1");
+  ctx
+    .reply(vec![MessageSegment::text("hello")])
+    .await
+    .unwrap();
+  let sent = api.sent.lock().await;
+  assert_eq!(sent.len(), 1);
+  assert_eq!(sent[0].0, "user");
+  assert_eq!(sent[0].1, "u1");
 }
 
 #[tokio::test]
 async fn test_reply_routes_group_invite_to_user() {
-    let api = Arc::new(MockApi::default());
-    let hooks = HookRegistry::new();
-    let ev = make_event("request", "group_invite", "u9", Some("g42"), "");
-    let ctx = PluginContext::new(ev, "test", make_self(), api.clone(), hooks);
+  let api = Arc::new(MockApi::default());
+  let hooks = HookRegistry::new();
+  let ev = make_event("request", "group_invite", "u9", Some("g42"), "");
+  let ctx = PluginContext::new(ev, "test", make_self(), api.clone(), hooks);
 
-    ctx.reply(vec![MessageSegment::text("noted")])
-        .await
-        .unwrap();
-    let sent = api.sent.lock().await;
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].0, "user");
-    assert_eq!(sent[0].1, "u9");
+  ctx
+    .reply(vec![MessageSegment::text("noted")])
+    .await
+    .unwrap();
+  let sent = api.sent.lock().await;
+  assert_eq!(sent.len(), 1);
+  assert_eq!(sent[0].0, "user");
+  assert_eq!(sent[0].1, "u9");
 }
 
 #[tokio::test]
 async fn test_reply_routes_empty_group_id_to_user() {
-    let api = Arc::new(MockApi::default());
-    let hooks = HookRegistry::new();
-    let ev = make_event("message", "group", "u7", Some(""), "hi");
-    let ctx = PluginContext::new(ev, "test", make_self(), api.clone(), hooks);
+  let api = Arc::new(MockApi::default());
+  let hooks = HookRegistry::new();
+  let ev = make_event("message", "group", "u7", Some(""), "hi");
+  let ctx = PluginContext::new(ev, "test", make_self(), api.clone(), hooks);
 
-    ctx.reply(vec![MessageSegment::text("fallback")])
-        .await
-        .unwrap();
-    let sent = api.sent.lock().await;
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].0, "user");
-    assert_eq!(sent[0].1, "u7");
+  ctx
+    .reply(vec![MessageSegment::text("fallback")])
+    .await
+    .unwrap();
+  let sent = api.sent.lock().await;
+  assert_eq!(sent.len(), 1);
+  assert_eq!(sent[0].0, "user");
+  assert_eq!(sent[0].1, "u7");
 }
 
 #[tokio::test]
 async fn test_approve_request_succeeds_for_request_event() {
-    let api = Arc::new(MockApi::default());
-    let hooks = HookRegistry::new();
-    let ev = make_event("request", "friend", "u2", None, "");
-    let ctx = PluginContext::new(ev, "test", make_self(), api.clone(), hooks);
+  let api = Arc::new(MockApi::default());
+  let hooks = HookRegistry::new();
+  let ev = make_event("request", "friend", "u2", None, "");
+  let ctx = PluginContext::new(ev, "test", make_self(), api.clone(), hooks);
 
-    ctx.approve_request(true, Some("welcome"), false)
-        .await
-        .unwrap();
-    let reqs = api.requests.lock().await;
-    assert_eq!(reqs.len(), 1);
-    assert_eq!(
-        reqs[0],
-        ("ev-1".to_string(), true, Some("welcome".to_string()), false)
-    );
+  ctx
+    .approve_request(true, Some("welcome"), false)
+    .await
+    .unwrap();
+  let reqs = api.requests.lock().await;
+  assert_eq!(reqs.len(), 1);
+  assert_eq!(
+    reqs[0],
+    ("ev-1".to_string(), true, Some("welcome".to_string()), false)
+  );
 }
 
 #[tokio::test]
 async fn test_approve_request_errors_on_non_request_event() {
-    let api = Arc::new(MockApi::default());
-    let hooks = HookRegistry::new();
-    let ev = make_event("message", "user", "u2", None, "hi");
-    let ctx = PluginContext::new(ev, "test", make_self(), api, hooks);
+  let api = Arc::new(MockApi::default());
+  let hooks = HookRegistry::new();
+  let ev = make_event("message", "user", "u2", None, "hi");
+  let ctx = PluginContext::new(ev, "test", make_self(), api, hooks);
 
-    let err = ctx.approve_request(true, None, false).await.unwrap_err();
-    assert!(err.message.contains("non-request"));
+  let err = ctx.approve_request(true, None, false).await.unwrap_err();
+  assert!(err.message.contains("non-request"));
 }
 
 #[tokio::test]
 async fn test_extract_text_message_ignores_non_text_segments() {
-    let mut ev = make_event("message", "group", "u1", Some("g1"), "");
-    ev.message = Some(vec![
-        MessageSegment::mention_user("bot-1", None),
-        MessageSegment::text("/echo "),
-        MessageSegment::reply("m1", None),
-        MessageSegment::text("hello"),
-    ]);
-    assert_eq!(extract_text_message(&ev), "/echo hello");
+  let mut ev = make_event("message", "group", "u1", Some("g1"), "");
+  ev.message = Some(vec![
+    MessageSegment::mention_user("bot-1", None),
+    MessageSegment::text("/echo "),
+    MessageSegment::reply("m1", None),
+    MessageSegment::text("hello"),
+  ]);
+  assert_eq!(extract_text_message(&ev), "/echo hello");
 }
 
 #[tokio::test]
 async fn test_command_exact_multi_and_regex() {
-    let cfg = PluginAppConfig::new("a1", "TestApp", CommandConfig::default());
-    let mut host = PluginAppHost::new(cfg).unwrap();
-    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+  let cfg = PluginAppConfig::new("a1", "TestApp", CommandConfig::default());
+  let mut host = PluginAppHost::new(cfg).unwrap();
+  let calls = Arc::new(Mutex::new(Vec::<String>::new()));
 
-    let c1 = Arc::clone(&calls);
-    let c2 = Arc::clone(&calls);
-    let c3 = Arc::clone(&calls);
+  let c1 = Arc::clone(&calls);
+  let c2 = Arc::clone(&calls);
+  let c3 = Arc::clone(&calls);
 
-    let plugin = PluginBuilder::new("cmds", "command tests")
-        .command_exact("ping", None, move |_ctx, args| {
-            let c1 = Arc::clone(&c1);
-            async move {
-                c1.lock().await.push(format!("exact:{args}"));
-                Ok(())
-            }
-        })
-        .command_multi(
-            vec!["say".into(), "echo".into()],
-            None,
-            move |_ctx, cmd, args| {
-                let c2 = Arc::clone(&c2);
-                async move {
-                    c2.lock().await.push(format!("multi:{cmd}:{args}"));
-                    Ok(())
-                }
-            },
-        )
-        .command_regex(
-            Regex::new(r"^roll (\d+)d(\d+)$").unwrap(),
-            None,
-            move |_ctx, caps| {
-                let c3 = Arc::clone(&c3);
-                async move {
-                    c3.lock().await.push(format!(
-                        "regex:{}:{}",
-                        caps[1].as_deref().unwrap_or(""),
-                        caps[2].as_deref().unwrap_or("")
-                    ));
-                    Ok(())
-                }
-            },
-        )
-        .build();
+  let plugin = PluginBuilder::new("cmds", "command tests")
+    .command_exact("ping", None, move |_ctx, args| {
+      let c1 = Arc::clone(&c1);
+      async move {
+        c1.lock().await.push(format!("exact:{args}"));
+        Ok(())
+      }
+    })
+    .command_multi(
+      vec!["say".into(), "echo".into()],
+      None,
+      move |_ctx, cmd, args| {
+        let c2 = Arc::clone(&c2);
+        async move {
+          c2.lock().await.push(format!("multi:{cmd}:{args}"));
+          Ok(())
+        }
+      },
+    )
+    .command_regex(
+      Regex::new(r"^roll (\d+)d(\d+)$").unwrap(),
+      None,
+      move |_ctx, caps| {
+        let c3 = Arc::clone(&c3);
+        async move {
+          c3.lock().await.push(format!(
+            "regex:{}:{}",
+            caps[1].as_deref().unwrap_or(""),
+            caps[2].as_deref().unwrap_or("")
+          ));
+          Ok(())
+        }
+      },
+    )
+    .build();
 
-    host.manager.register(plugin);
-    let api = Arc::new(MockApi::default());
-    host.connect_client("c1", api, make_self()).await;
+  host.manager.register(plugin);
+  let api = Arc::new(MockApi::default());
+  host.connect_client("c1", api, make_self()).await;
 
-    assert!(
-        host.dispatch_event(
-            "c1",
-            make_event("message", "group", "u1", Some("g1"), "/ping 123")
-        )
-        .await
-    );
-    assert!(
-        host.dispatch_event(
-            "c1",
-            make_event("message", "group", "u1", Some("g1"), "/echo world")
-        )
-        .await
-    );
-    assert!(
-        host.dispatch_event(
-            "c1",
-            make_event("message", "group", "u1", Some("g1"), "/roll 2d6")
-        )
-        .await
-    );
-    assert!(
-        !host
-            .dispatch_event(
-                "c1",
-                make_event("message", "group", "u1", Some("g1"), "no prefix")
-            )
-            .await
-    );
+  assert!(
+    host
+      .dispatch_event(
+        "c1",
+        make_event("message", "group", "u1", Some("g1"), "/ping 123")
+      )
+      .await
+  );
+  assert!(
+    host
+      .dispatch_event(
+        "c1",
+        make_event("message", "group", "u1", Some("g1"), "/echo world")
+      )
+      .await
+  );
+  assert!(
+    host
+      .dispatch_event(
+        "c1",
+        make_event("message", "group", "u1", Some("g1"), "/roll 2d6")
+      )
+      .await
+  );
+  assert!(
+    !host
+      .dispatch_event(
+        "c1",
+        make_event("message", "group", "u1", Some("g1"), "no prefix")
+      )
+      .await
+  );
 
-    let out = calls.lock().await.clone();
-    assert_eq!(out, vec!["exact:123", "multi:echo:world", "regex:2:6"]);
+  let out = calls.lock().await.clone();
+  assert_eq!(out, vec!["exact:123", "multi:echo:world", "regex:2:6"]);
 }
 
 #[tokio::test]
 async fn test_command_handler_error_and_panic_are_isolated() {
-    let cfg = PluginAppConfig::new("a1", "TestApp", CommandConfig::default());
-    let mut host = PluginAppHost::new(cfg).unwrap();
-    let ok_ran = Arc::new(AtomicBool::new(false));
-    let ok_flag = Arc::clone(&ok_ran);
+  let cfg = PluginAppConfig::new("a1", "TestApp", CommandConfig::default());
+  let mut host = PluginAppHost::new(cfg).unwrap();
+  let ok_ran = Arc::new(AtomicBool::new(false));
+  let ok_flag = Arc::clone(&ok_ran);
 
-    let plugin = PluginBuilder::new("iso", "isolation")
-        .command_exact("err", None, |_ctx, _| async {
-            Err(PhiliaError::msg("boom"))
-        })
-        .command_exact("panic", None, |_ctx, _| async {
-            panic!("handler panic");
-        })
-        .command_exact("ok", None, move |_ctx, _| {
-            let ok_flag = Arc::clone(&ok_flag);
-            async move {
-                ok_flag.store(true, Ordering::SeqCst);
-                Ok(())
-            }
-        })
-        .build();
+  let plugin = PluginBuilder::new("iso", "isolation")
+    .command_exact("err", None, |_ctx, _| async {
+      Err(PhiliaError::msg("boom"))
+    })
+    .command_exact("panic", None, |_ctx, _| async {
+      panic!("handler panic");
+    })
+    .command_exact("ok", None, move |_ctx, _| {
+      let ok_flag = Arc::clone(&ok_flag);
+      async move {
+        ok_flag.store(true, Ordering::SeqCst);
+        Ok(())
+      }
+    })
+    .build();
 
-    host.manager.register(plugin);
-    host.connect_client("c1", Arc::new(MockApi::default()), make_self())
-        .await;
+  host.manager.register(plugin);
+  host
+    .connect_client("c1", Arc::new(MockApi::default()), make_self())
+    .await;
 
-    assert!(
-        host.dispatch_event("c1", make_event("message", "user", "u1", None, "/err "))
-            .await
-    );
-    assert!(
-        host.dispatch_event("c1", make_event("message", "user", "u1", None, "/panic "))
-            .await
-    );
-    assert!(
-        host.dispatch_event("c1", make_event("message", "user", "u1", None, "/ok "))
-            .await
-    );
-    assert!(ok_ran.load(Ordering::SeqCst));
+  assert!(
+    host
+      .dispatch_event("c1", make_event("message", "user", "u1", None, "/err "))
+      .await
+  );
+  assert!(
+    host
+      .dispatch_event("c1", make_event("message", "user", "u1", None, "/panic "))
+      .await
+  );
+  assert!(
+    host
+      .dispatch_event("c1", make_event("message", "user", "u1", None, "/ok "))
+      .await
+  );
+  assert!(ok_ran.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
 async fn test_middleware_order_and_short_circuit() {
-    let cfg = PluginAppConfig::new("a1", "TestApp", CommandConfig::default());
-    let mut host = PluginAppHost::new(cfg).unwrap();
-    let trace = Arc::new(Mutex::new(Vec::<String>::new()));
+  let cfg = PluginAppConfig::new("a1", "TestApp", CommandConfig::default());
+  let mut host = PluginAppHost::new(cfg).unwrap();
+  let trace = Arc::new(Mutex::new(Vec::<String>::new()));
 
-    let t1 = Arc::clone(&trace);
-    let t2 = Arc::clone(&trace);
-    let t3 = Arc::clone(&trace);
+  let t1 = Arc::clone(&trace);
+  let t2 = Arc::clone(&trace);
+  let t3 = Arc::clone(&trace);
 
-    let p = PluginBuilder::new("mw", "middleware")
-        .use_middleware(10, "message", None, move |_ctx, next| {
-            let t1 = Arc::clone(&t1);
-            async move {
-                t1.lock().await.push("before-10".into());
-                let res = next().await?;
-                t1.lock().await.push("after-10".into());
-                Ok(res)
-            }
-        })
-        .use_middleware(5, "message", None, move |_ctx, next| {
-            let t2 = Arc::clone(&t2);
-            async move {
-                t2.lock().await.push("before-5".into());
-                let res = next().await?;
-                t2.lock().await.push("after-5".into());
-                Ok(res)
-            }
-        })
-        .on_event("message", None, move |_ctx| {
-            let t3 = Arc::clone(&t3);
-            async move {
-                t3.lock().await.push("event".into());
-                Ok(())
-            }
-        })
-        .build();
+  let p = PluginBuilder::new("mw", "middleware")
+    .use_middleware(10, "message", None, move |_ctx, next| {
+      let t1 = Arc::clone(&t1);
+      async move {
+        t1.lock().await.push("before-10".into());
+        let res = next().await?;
+        t1.lock().await.push("after-10".into());
+        Ok(res)
+      }
+    })
+    .use_middleware(5, "message", None, move |_ctx, next| {
+      let t2 = Arc::clone(&t2);
+      async move {
+        t2.lock().await.push("before-5".into());
+        let res = next().await?;
+        t2.lock().await.push("after-5".into());
+        Ok(res)
+      }
+    })
+    .on_event("message", None, move |_ctx| {
+      let t3 = Arc::clone(&t3);
+      async move {
+        t3.lock().await.push("event".into());
+        Ok(())
+      }
+    })
+    .build();
 
-    host.manager.register(p);
-    host.connect_client("c1", Arc::new(MockApi::default()), make_self())
-        .await;
+  host.manager.register(p);
+  host
+    .connect_client("c1", Arc::new(MockApi::default()), make_self())
+    .await;
 
-    assert!(
-        host.dispatch_event("c1", make_event("message", "user", "u1", None, "hello"))
-            .await
-    );
-    assert_eq!(
-        *trace.lock().await,
-        vec!["before-5", "before-10", "event", "after-10", "after-5"]
-    );
+  assert!(
+    host
+      .dispatch_event("c1", make_event("message", "user", "u1", None, "hello"))
+      .await
+  );
+  assert_eq!(
+    *trace.lock().await,
+    vec!["before-5", "before-10", "event", "after-10", "after-5"]
+  );
 
-    // Short-circuit middleware stops chain before event handler runs.
-    let cfg2 = PluginAppConfig::new("a2", "Short", CommandConfig::default());
-    let mut host2 = PluginAppHost::new(cfg2).unwrap();
-    let event_called = Arc::new(AtomicBool::new(false));
-    let ec = Arc::clone(&event_called);
-    let p2 = PluginBuilder::new("sc", "short circuit")
-        .use_middleware(1, "message", None, |_ctx, _next| async { Ok(true) })
-        .on_event("message", None, move |_ctx| {
-            let ec = Arc::clone(&ec);
-            async move {
-                ec.store(true, Ordering::SeqCst);
-                Ok(())
-            }
-        })
-        .build();
-    host2.manager.register(p2);
+  // Short-circuit middleware stops chain before event handler runs.
+  let cfg2 = PluginAppConfig::new("a2", "Short", CommandConfig::default());
+  let mut host2 = PluginAppHost::new(cfg2).unwrap();
+  let event_called = Arc::new(AtomicBool::new(false));
+  let ec = Arc::clone(&event_called);
+  let p2 = PluginBuilder::new("sc", "short circuit")
+    .use_middleware(1, "message", None, |_ctx, _next| async { Ok(true) })
+    .on_event("message", None, move |_ctx| {
+      let ec = Arc::clone(&ec);
+      async move {
+        ec.store(true, Ordering::SeqCst);
+        Ok(())
+      }
+    })
+    .build();
+  host2.manager.register(p2);
+  host2
+    .connect_client("c1", Arc::new(MockApi::default()), make_self())
+    .await;
+  assert!(
     host2
-        .connect_client("c1", Arc::new(MockApi::default()), make_self())
-        .await;
-    assert!(
-        host2
-            .dispatch_event("c1", make_event("message", "user", "u1", None, "hi"))
-            .await
-    );
-    assert!(!event_called.load(Ordering::SeqCst));
+      .dispatch_event("c1", make_event("message", "user", "u1", None, "hi"))
+      .await
+  );
+  assert!(!event_called.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
 async fn test_middleware_duplicate_next_call_is_rejected_and_isolated() {
-    let cfg = PluginAppConfig::new("a1", "DupNext", CommandConfig::default());
-    let mut host = PluginAppHost::new(cfg).unwrap();
-    let dup_err = Arc::new(AtomicBool::new(false));
-    let dup_flag = Arc::clone(&dup_err);
+  let cfg = PluginAppConfig::new("a1", "DupNext", CommandConfig::default());
+  let mut host = PluginAppHost::new(cfg).unwrap();
+  let dup_err = Arc::new(AtomicBool::new(false));
+  let dup_flag = Arc::clone(&dup_err);
 
-    let p = PluginBuilder::new("dup", "dup next")
-        .use_middleware(1, "message", None, move |_ctx, next| {
-            let dup_flag = Arc::clone(&dup_flag);
-            async move {
-                let first = next().await?;
-                let second = next().await;
-                if second.is_err() {
-                    dup_flag.store(true, Ordering::SeqCst);
-                }
-                second.map(|_| first)
-            }
-        })
-        .build();
+  let p = PluginBuilder::new("dup", "dup next")
+    .use_middleware(1, "message", None, move |_ctx, next| {
+      let dup_flag = Arc::clone(&dup_flag);
+      async move {
+        let first = next().await?;
+        let second = next().await;
+        if second.is_err() {
+          dup_flag.store(true, Ordering::SeqCst);
+        }
+        second.map(|_| first)
+      }
+    })
+    .build();
 
-    host.manager.register(p);
-    host.connect_client("c1", Arc::new(MockApi::default()), make_self())
-        .await;
+  host.manager.register(p);
+  host
+    .connect_client("c1", Arc::new(MockApi::default()), make_self())
+    .await;
 
-    let handled = host
-        .dispatch_event("c1", make_event("message", "user", "u1", None, "hi"))
-        .await;
-    assert!(handled);
-    assert!(dup_err.load(Ordering::SeqCst));
+  let handled = host
+    .dispatch_event("c1", make_event("message", "user", "u1", None, "hi"))
+    .await;
+  assert!(handled);
+  assert!(dup_err.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
 async fn test_hook_set_passthrough_and_cancel() {
-    let cfg = PluginAppConfig::new("a1", "Hook", CommandConfig::default());
-    let mut host = PluginAppHost::new(cfg).unwrap();
-    let seen = Arc::new(AtomicUsize::new(0));
-    let s1 = Arc::clone(&seen);
-    let event_seen = Arc::new(AtomicUsize::new(0));
-    let e1 = Arc::clone(&event_seen);
+  let cfg = PluginAppConfig::new("a1", "Hook", CommandConfig::default());
+  let mut host = PluginAppHost::new(cfg).unwrap();
+  let seen = Arc::new(AtomicUsize::new(0));
+  let s1 = Arc::clone(&seen);
+  let event_seen = Arc::new(AtomicUsize::new(0));
+  let e1 = Arc::clone(&event_seen);
 
-    host.manager.register(
-        PluginBuilder::new("ev", "ev")
-            .on_event("message", None, move |_ctx| {
-                let e1 = Arc::clone(&e1);
-                async move {
-                    e1.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
-                }
-            })
-            .build(),
-    );
-    host.connect_client("c1", Arc::new(MockApi::default()), make_self())
-        .await;
+  host.manager.register(
+    PluginBuilder::new("ev", "ev")
+      .on_event("message", None, move |_ctx| {
+        let e1 = Arc::clone(&e1);
+        async move {
+          e1.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        }
+      })
+      .build(),
+  );
+  host
+    .connect_client("c1", Arc::new(MockApi::default()), make_self())
+    .await;
 
-    let opts = HookOptions::new("message").with_uid("u1");
-    let handle = host
-        .dispatcher
-        .hooks
-        .set(
-            opts,
-            "hook-plugin",
-            Arc::new(move |_ctx| {
-                let s1 = Arc::clone(&s1);
-                Box::pin(async move {
-                    s1.fetch_add(1, Ordering::SeqCst);
-                    Ok(false) // pass through
-                })
-            }),
-        )
-        .await;
+  let opts = HookOptions::new("message").with_uid("u1");
+  let handle = host
+    .dispatcher
+    .hooks
+    .set(
+      opts,
+      "hook-plugin",
+      Arc::new(move |_ctx| {
+        let s1 = Arc::clone(&s1);
+        Box::pin(async move {
+          s1.fetch_add(1, Ordering::SeqCst);
+          Ok(false) // pass through
+        })
+      }),
+    )
+    .await;
 
-    host.dispatch_event("c1", make_event("message", "user", "u1", None, "hi"))
-        .await;
-    assert_eq!(seen.load(Ordering::SeqCst), 1);
-    assert_eq!(event_seen.load(Ordering::SeqCst), 1);
+  host
+    .dispatch_event("c1", make_event("message", "user", "u1", None, "hi"))
+    .await;
+  assert_eq!(seen.load(Ordering::SeqCst), 1);
+  assert_eq!(event_seen.load(Ordering::SeqCst), 1);
 
-    assert!(handle.cancel().await);
-    host.dispatch_event("c1", make_event("message", "user", "u1", None, "hi"))
-        .await;
-    assert_eq!(seen.load(Ordering::SeqCst), 1);
-    assert_eq!(event_seen.load(Ordering::SeqCst), 2);
+  assert!(handle.cancel().await);
+  host
+    .dispatch_event("c1", make_event("message", "user", "u1", None, "hi"))
+    .await;
+  assert_eq!(seen.load(Ordering::SeqCst), 1);
+  assert_eq!(event_seen.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
 async fn test_hook_once_intercepts_and_autoremoves() {
-    let cfg = PluginAppConfig::new("a1", "HookOnce", CommandConfig::default());
-    let mut host = PluginAppHost::new(cfg).unwrap();
-    let count = Arc::new(AtomicUsize::new(0));
-    let c1 = Arc::clone(&count);
-    let ev_count = Arc::new(AtomicUsize::new(0));
-    let e1 = Arc::clone(&ev_count);
+  let cfg = PluginAppConfig::new("a1", "HookOnce", CommandConfig::default());
+  let mut host = PluginAppHost::new(cfg).unwrap();
+  let count = Arc::new(AtomicUsize::new(0));
+  let c1 = Arc::clone(&count);
+  let ev_count = Arc::new(AtomicUsize::new(0));
+  let e1 = Arc::clone(&ev_count);
 
-    host.manager.register(
-        PluginBuilder::new("ev", "ev")
-            .on_event("message", None, move |_ctx| {
-                let e1 = Arc::clone(&e1);
-                async move {
-                    e1.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
-                }
-            })
-            .build(),
-    );
-    host.connect_client("c1", Arc::new(MockApi::default()), make_self())
-        .await;
+  host.manager.register(
+    PluginBuilder::new("ev", "ev")
+      .on_event("message", None, move |_ctx| {
+        let e1 = Arc::clone(&e1);
+        async move {
+          e1.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        }
+      })
+      .build(),
+  );
+  host
+    .connect_client("c1", Arc::new(MockApi::default()), make_self())
+    .await;
 
-    host.dispatcher
-        .hooks
-        .once(
-            HookOptions::new("message").with_uid("u1"),
-            "once-p",
-            Arc::new(move |_ctx| {
-                let c1 = Arc::clone(&c1);
-                Box::pin(async move {
-                    c1.fetch_add(1, Ordering::SeqCst);
-                    Ok(true) // intercept
-                })
-            }),
-        )
-        .await;
+  host
+    .dispatcher
+    .hooks
+    .once(
+      HookOptions::new("message").with_uid("u1"),
+      "once-p",
+      Arc::new(move |_ctx| {
+        let c1 = Arc::clone(&c1);
+        Box::pin(async move {
+          c1.fetch_add(1, Ordering::SeqCst);
+          Ok(true) // intercept
+        })
+      }),
+    )
+    .await;
 
-    host.dispatch_event("c1", make_event("message", "user", "u1", None, "1"))
-        .await;
-    host.dispatch_event("c1", make_event("message", "user", "u1", None, "2"))
-        .await;
-    assert_eq!(count.load(Ordering::SeqCst), 1);
-    assert_eq!(ev_count.load(Ordering::SeqCst), 1);
-    assert!(host.dispatcher.hooks.is_empty().await);
+  host
+    .dispatch_event("c1", make_event("message", "user", "u1", None, "1"))
+    .await;
+  host
+    .dispatch_event("c1", make_event("message", "user", "u1", None, "2"))
+    .await;
+  assert_eq!(count.load(Ordering::SeqCst), 1);
+  assert_eq!(ev_count.load(Ordering::SeqCst), 1);
+  assert!(host.dispatcher.hooks.is_empty().await);
 }
 
 #[tokio::test]
 async fn test_hook_wait_resolves_and_times_out_cleanly() {
-    let cfg = PluginAppConfig::new("a1", "HookWait", CommandConfig::default());
-    let host = Arc::new(PluginAppHost::new(cfg).unwrap());
-    host.connect_client("c1", Arc::new(MockApi::default()), make_self())
-        .await;
+  let cfg = PluginAppConfig::new("a1", "HookWait", CommandConfig::default());
+  let host = Arc::new(PluginAppHost::new(cfg).unwrap());
+  host
+    .connect_client("c1", Arc::new(MockApi::default()), make_self())
+    .await;
 
-    let hooks = Arc::clone(&host.dispatcher.hooks);
-    let waiter = tokio::spawn(async move {
-        hooks
-            .wait_next(
-                HookOptions::new("message").with_uid("u42"),
-                "waiter",
-                Some(Duration::from_secs(2)),
-            )
-            .await
-    });
+  let hooks = Arc::clone(&host.dispatcher.hooks);
+  let waiter = tokio::spawn(async move {
+    hooks
+      .wait_next(
+        HookOptions::new("message").with_uid("u42"),
+        "waiter",
+        Some(Duration::from_secs(2)),
+      )
+      .await
+  });
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while host.dispatcher.hooks.is_empty().await && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    host.dispatch_event("c1", make_event("message", "user", "u42", None, "answer"))
-        .await;
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+  while host.dispatcher.hooks.is_empty().await && tokio::time::Instant::now() < deadline {
+    tokio::time::sleep(Duration::from_millis(5)).await;
+  }
+  host
+    .dispatch_event("c1", make_event("message", "user", "u42", None, "answer"))
+    .await;
 
-    let ctx = waiter.await.unwrap().unwrap();
-    assert_eq!(extract_text_message(&ctx.event), "answer");
-    assert!(host.dispatcher.hooks.is_empty().await);
+  let ctx = waiter.await.unwrap().unwrap();
+  assert_eq!(extract_text_message(&ctx.event), "answer");
+  assert!(host.dispatcher.hooks.is_empty().await);
 
-    // Timeout cleans up hook entry.
-    let err = host
-        .dispatcher
-        .hooks
-        .wait_next(
-            HookOptions::new("message").with_uid("nobody"),
-            "waiter",
-            Some(Duration::from_millis(30)),
-        )
-        .await;
-    assert!(err.is_err());
-    assert!(host.dispatcher.hooks.is_empty().await);
+  // Timeout cleans up hook entry.
+  let err = host
+    .dispatcher
+    .hooks
+    .wait_next(
+      HookOptions::new("message").with_uid("nobody"),
+      "waiter",
+      Some(Duration::from_millis(30)),
+    )
+    .await;
+  assert!(err.is_err());
+  assert!(host.dispatcher.hooks.is_empty().await);
 }
 
 #[tokio::test]
 async fn test_context_hook_defaults_inherit_event_fields() {
-    let api = Arc::new(MockApi::default());
-    let hooks = HookRegistry::new();
-    let ev = make_event("message", "group", "u5", Some("g9"), "hi");
-    let ctx = PluginContext::new(ev, "p", make_self(), api, hooks);
+  let api = Arc::new(MockApi::default());
+  let hooks = HookRegistry::new();
+  let ev = make_event("message", "group", "u5", Some("g9"), "hi");
+  let ctx = PluginContext::new(ev, "p", make_self(), api, hooks);
 
-    let defaults = ctx.default_hook_opts();
-    assert_eq!(defaults.event_type, "message");
-    assert_eq!(defaults.scene.as_deref(), Some("group"));
-    assert_eq!(defaults.uid.as_deref(), Some("u5"));
-    assert_eq!(defaults.gid.as_deref(), Some("g9"));
+  let defaults = ctx.default_hook_opts();
+  assert_eq!(defaults.event_type, "message");
+  assert_eq!(defaults.scene.as_deref(), Some("group"));
+  assert_eq!(defaults.uid.as_deref(), Some("u5"));
+  assert_eq!(defaults.gid.as_deref(), Some("g9"));
 }
 
 #[tokio::test]
 async fn test_plugin_manager_sorts_by_priority_and_isolates_start_errors() {
-    let mut mgr = PluginManager::default();
-    let order = Arc::new(Mutex::new(Vec::<String>::new()));
+  let mut mgr = PluginManager::default();
+  let order = Arc::new(Mutex::new(Vec::<String>::new()));
 
-    let o1 = Arc::clone(&order);
-    let o2 = Arc::clone(&order);
-    let o3 = Arc::clone(&order);
+  let o1 = Arc::clone(&order);
+  let o2 = Arc::clone(&order);
+  let o3 = Arc::clone(&order);
 
-    mgr.register(
-        PluginBuilder::new("late", "")
-            .priority(10)
-            .on_start(move |_| {
-                let o1 = Arc::clone(&o1);
-                async move {
-                    o1.lock().await.push("late".into());
-                    Ok(())
-                }
-            })
-            .build(),
-    );
-    mgr.register(
-        PluginBuilder::new("first", "")
-            .priority(-5)
-            .on_start(move |_| {
-                let o2 = Arc::clone(&o2);
-                async move {
-                    o2.lock().await.push("first".into());
-                    Err(PhiliaError::msg("start fail"))
-                }
-            })
-            .build(),
-    );
-    mgr.register(
-        PluginBuilder::new("mid", "")
-            .priority(0)
-            .on_start(move |_| {
-                let o3 = Arc::clone(&o3);
-                async move {
-                    o3.lock().await.push("mid".into());
-                    Ok(())
-                }
-            })
-            .build(),
-    );
+  mgr.register(
+    PluginBuilder::new("late", "")
+      .priority(10)
+      .on_start(move |_| {
+        let o1 = Arc::clone(&o1);
+        async move {
+          o1.lock().await.push("late".into());
+          Ok(())
+        }
+      })
+      .build(),
+  );
+  mgr.register(
+    PluginBuilder::new("first", "")
+      .priority(-5)
+      .on_start(move |_| {
+        let o2 = Arc::clone(&o2);
+        async move {
+          o2.lock().await.push("first".into());
+          Err(PhiliaError::msg("start fail"))
+        }
+      })
+      .build(),
+  );
+  mgr.register(
+    PluginBuilder::new("mid", "")
+      .priority(0)
+      .on_start(move |_| {
+        let o3 = Arc::clone(&o3);
+        async move {
+          o3.lock().await.push("mid".into());
+          Ok(())
+        }
+      })
+      .build(),
+  );
 
-    assert_eq!(mgr.plugin_names(), vec!["first", "mid", "late"]);
-    mgr.exec_start().await;
-    assert_eq!(*order.lock().await, vec!["first", "mid", "late"]);
+  assert_eq!(mgr.plugin_names(), vec!["first", "mid", "late"]);
+  mgr.exec_start().await;
+  assert_eq!(*order.lock().await, vec!["first", "mid", "late"]);
 }
 
 #[tokio::test]
 async fn test_plugin_manager_schedule_cancels_cleanly_on_stop() {
-    let mut mgr = PluginManager::default();
-    let ticks = Arc::new(AtomicUsize::new(0));
-    let t1 = Arc::clone(&ticks);
+  let mut mgr = PluginManager::default();
+  let ticks = Arc::new(AtomicUsize::new(0));
+  let t1 = Arc::clone(&ticks);
 
-    mgr.register(
-        PluginBuilder::new("ticker", "")
-            .schedule_interval(Duration::from_millis(25), move |_| {
-                let t1 = Arc::clone(&t1);
-                async move {
-                    t1.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
-                }
-            })
-            .build(),
-    );
+  mgr.register(
+    PluginBuilder::new("ticker", "")
+      .schedule_interval(Duration::from_millis(25), move |_| {
+        let t1 = Arc::clone(&t1);
+        async move {
+          t1.fetch_add(1, Ordering::SeqCst);
+          Ok(())
+        }
+      })
+      .build(),
+  );
 
-    mgr.exec_start().await;
-    assert_eq!(mgr.active_schedule_count().await, 1);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while ticks.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert!(ticks.load(Ordering::SeqCst) >= 1);
+  mgr.exec_start().await;
+  assert_eq!(mgr.active_schedule_count().await, 1);
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+  while ticks.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+    tokio::time::sleep(Duration::from_millis(5)).await;
+  }
+  assert!(ticks.load(Ordering::SeqCst) >= 1);
 
-    mgr.exec_stop().await;
-    assert_eq!(mgr.active_schedule_count().await, 0);
-    let stopped_at = ticks.load(Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    assert_eq!(ticks.load(Ordering::SeqCst), stopped_at);
+  mgr.exec_stop().await;
+  assert_eq!(mgr.active_schedule_count().await, 0);
+  let stopped_at = ticks.load(Ordering::SeqCst);
+  tokio::time::sleep(Duration::from_millis(80)).await;
+  assert_eq!(ticks.load(Ordering::SeqCst), stopped_at);
 }
 
 #[tokio::test]
 async fn test_trait_plugin_registration_and_app_config_validation() {
-    struct EchoPlugin;
-    impl Plugin for EchoPlugin {
-        fn name(&self) -> &str {
-            "echo-trait"
-        }
-        fn priority(&self) -> i32 {
-            1
-        }
-        fn configure(&self, builder: PluginBuilder) -> PluginBuilder {
-            builder.command(CommandMatcher::Exact("hi".into()), None, |_ctx, _| async {
-                Ok(())
-            })
-        }
+  struct EchoPlugin;
+  impl Plugin for EchoPlugin {
+    fn name(&self) -> &str {
+      "echo-trait"
     }
+    fn priority(&self) -> i32 {
+      1
+    }
+    fn configure(&self, builder: PluginBuilder) -> PluginBuilder {
+      builder.command(CommandMatcher::Exact("hi".into()), None, |_ctx, _| async {
+        Ok(())
+      })
+    }
+  }
 
-    let bad = PluginAppConfig::new(
-        "id",
-        "bad",
-        CommandConfig {
-            prefix: "".into(),
-            split: " ".into(),
-        },
-    );
-    assert!(bad.verify_config().is_err());
+  let bad = PluginAppConfig::new(
+    "id",
+    "bad",
+    CommandConfig {
+      prefix: "".into(),
+      split: " ".into(),
+    },
+  );
+  assert!(bad.verify_config().is_err());
 
-    let good = PluginAppConfig::new("id", "good", CommandConfig::default());
-    let mut host = PluginAppHost::new(good).unwrap();
-    host.manager.register_trait(&EchoPlugin);
-    assert_eq!(host.manager.plugin_names(), vec!["echo-trait"]);
+  let good = PluginAppConfig::new("id", "good", CommandConfig::default());
+  let mut host = PluginAppHost::new(good).unwrap();
+  host.manager.register_trait(&EchoPlugin);
+  assert_eq!(host.manager.plugin_names(), vec!["echo-trait"]);
 
-    // Unknown client disconnect is safe.
-    assert!(!host.disconnect_client("missing").await);
-    let base: BaseContext = host
-        .connect_client("c1", Arc::new(MockApi::default()), make_self())
-        .await;
-    assert_eq!(base.client_id, "c1");
-    assert_eq!(host.connected_count().await, 1);
-    assert!(host.disconnect_client("c1").await);
-    assert_eq!(host.connected_count().await, 0);
+  // Unknown client disconnect is safe.
+  assert!(!host.disconnect_client("missing").await);
+  let base: BaseContext = host
+    .connect_client("c1", Arc::new(MockApi::default()), make_self())
+    .await;
+  assert_eq!(base.client_id, "c1");
+  assert_eq!(host.connected_count().await, 1);
+  assert!(host.disconnect_client("c1").await);
+  assert_eq!(host.connected_count().await, 0);
 }

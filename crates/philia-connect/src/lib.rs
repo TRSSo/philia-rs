@@ -15,15 +15,15 @@ pub use encoder::{Codec, Encoder, EncodersConfig, Transform};
 pub use handle::{CacheState, DefaultHandlerFn, HandleMap, HandlerFn, ReplyCache};
 pub use http::{HttpRpcClient, HttpRpcServer};
 pub use protocol::{
-    ConnectOptions, ErrorData, Frame, MetaInfo, PROTOCOL_VERSION, STATUS_ASYNC, STATUS_ERROR,
-    STATUS_REQUEST, STATUS_RESPONSE, TimeoutConfig,
+  ConnectOptions, ErrorData, Frame, MetaInfo, PROTOCOL_VERSION, STATUS_ASYNC, STATUS_ERROR,
+  STATUS_REQUEST, STATUS_RESPONSE, TimeoutConfig,
 };
 pub use socket::{FrameDecoder, SocketClient, SocketServer, parse_tcp_address};
 pub use websocket::{WsClient, WsServer};
 
 #[async_trait]
 pub trait RpcEndpoint: Send + Sync {
-    fn id(&self) -> &str;
-    fn is_open(&self) -> bool;
-    async fn request_raw(&self, method: &str, params: Value) -> Result<Value>;
+  fn id(&self) -> &str;
+  fn is_open(&self) -> bool;
+  async fn request_raw(&self, method: &str, params: Value) -> Result<Value>;
 }

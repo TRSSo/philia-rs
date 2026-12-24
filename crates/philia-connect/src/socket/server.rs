@@ -18,351 +18,354 @@ use crate::socket::client::{perform_socket_handshake, spawn_socket_io};
 use crate::socket::framing::FrameDecoder;
 
 struct ServerState {
-    next_conn_id: u64,
-    handshaking: HashMap<u64, JoinHandle<()>>,
-    clients: HashMap<u64, (Arc<RpcSession>, JoinHandle<()>)>,
+  next_conn_id: u64,
+  handshaking: HashMap<u64, JoinHandle<()>>,
+  clients: HashMap<u64, (Arc<RpcSession>, JoinHandle<()>)>,
 }
 
 /// Socket RPC server supporting TCP IPv4/IPv6 and Unix Domain Sockets.
 pub struct SocketServer {
-    handle: Arc<HandleMap>,
-    opts: ConnectOptions,
-    limit: Option<usize>,
-    state: Arc<Mutex<ServerState>>,
-    shutdown: Arc<Notify>,
-    accept_task: Mutex<Option<JoinHandle<()>>>,
-    local_addr: Mutex<Option<SocketAddr>>,
-    active_count: Arc<AtomicU64>,
+  handle: Arc<HandleMap>,
+  opts: ConnectOptions,
+  limit: Option<usize>,
+  state: Arc<Mutex<ServerState>>,
+  shutdown: Arc<Notify>,
+  accept_task: Mutex<Option<JoinHandle<()>>>,
+  local_addr: Mutex<Option<SocketAddr>>,
+  active_count: Arc<AtomicU64>,
 }
 
 impl SocketServer {
-    pub fn new(handle: HandleMap, mut opts: ConnectOptions, limit: Option<usize>) -> Self {
-        if opts.meta.name == "Client" {
-            opts.meta.name = "Server".to_string();
+  pub fn new(handle: HandleMap, mut opts: ConnectOptions, limit: Option<usize>) -> Self {
+    if opts.meta.name == "Client" {
+      opts.meta.name = "Server".to_string();
+    }
+    Self {
+      handle: Arc::new(handle),
+      opts,
+      limit,
+      state: Arc::new(Mutex::new(ServerState {
+        next_conn_id: 1,
+        handshaking: HashMap::new(),
+        clients: HashMap::new(),
+      })),
+      shutdown: Arc::new(Notify::new()),
+      accept_task: Mutex::new(None),
+      local_addr: Mutex::new(None),
+      active_count: Arc::new(AtomicU64::new(0)),
+    }
+  }
+
+  pub fn from_defaults(handle: HandleMap) -> Self {
+    Self::new(handle, ConnectOptions::default(), None)
+  }
+
+  pub fn meta(&self) -> &MetaInfo {
+    &self.opts.meta
+  }
+
+  pub fn local_addr(&self) -> Option<SocketAddr> {
+    *self.local_addr.lock().expect("local_addr poisoned")
+  }
+
+  pub fn client_count(&self) -> usize {
+    self
+      .state
+      .lock()
+      .expect("server state poisoned")
+      .clients
+      .len()
+  }
+
+  pub fn handshaking_count(&self) -> usize {
+    self
+      .state
+      .lock()
+      .expect("server state poisoned")
+      .handshaking
+      .len()
+  }
+
+  /// Return a snapshot of active connected client sessions for server->client RPC.
+  pub fn clients(&self) -> Vec<Arc<RpcSession>> {
+    self
+      .state
+      .lock()
+      .expect("server state poisoned")
+      .clients
+      .values()
+      .map(|(s, _)| Arc::clone(s))
+      .collect()
+  }
+
+  pub async fn listen(&self, path: &str) -> Result<()> {
+    if path.starts_with("tcp://") {
+      let (host, port) = parse_tcp_address(path)?;
+      let bind_host = if host.is_empty() { "0.0.0.0" } else { &host };
+      let addr = if bind_host.contains(':') && !bind_host.starts_with('[') {
+        format!("[{bind_host}]:{port}")
+      } else {
+        format!("{bind_host}:{port}")
+      };
+      let listener = TcpListener::bind(&addr)
+        .await
+        .map_err(|e| PhiliaError::new("BindError", format!("TCP bind {addr} failed: {e}")))?;
+      let bound = listener.local_addr().ok();
+      *self.local_addr.lock().expect("local_addr poisoned") = bound;
+      info!(?bound, "socket server listening");
+
+      let state = Arc::clone(&self.state);
+      let handle = Arc::clone(&self.handle);
+      let opts = self.opts.clone();
+      let limit = self.limit;
+      let shutdown = Arc::clone(&self.shutdown);
+      let active_count = Arc::clone(&self.active_count);
+
+      let task = tokio::spawn(async move {
+        loop {
+          tokio::select! {
+              () = shutdown.notified() => break,
+              accept_res = listener.accept() => {
+                  let (stream, peer) = match accept_res {
+                      Ok(v) => v,
+                      Err(err) => {
+                          warn!(%err, "socket accept error");
+                          continue;
+                      }
+                  };
+                  let _ = stream.set_nodelay(true);
+                  if let Some(max) = limit
+                      && active_count.load(Ordering::SeqCst) as usize >= max
+                  {
+                      warn!(%peer, max, "connection limit reached, dropping peer");
+                      drop(stream);
+                      continue;
+                  }
+
+                  let conn_id = {
+                      let mut st = state.lock().expect("server state poisoned");
+                      let id = st.next_conn_id;
+                      st.next_conn_id += 1;
+                      id
+                  };
+
+                  let state_c = Arc::clone(&state);
+                  let handle_c = Arc::clone(&handle);
+                  let opts_c = opts.clone();
+                  let active_c = Arc::clone(&active_count);
+                  let hs_task = tokio::spawn(async move {
+                      let (mut reader, mut writer) = stream.into_split();
+                      let mut decoder = FrameDecoder::new();
+                      let hs = perform_socket_handshake(
+                          &mut reader,
+                          &mut writer,
+                          &mut decoder,
+                          &opts_c.meta,
+                          opts_c.timeout.send,
+                      )
+                      .await;
+                      let (remote_meta, encoder) = match hs {
+                          Ok(v) => v,
+                          Err(err) => {
+                              debug!(%peer, %err, "socket handshake failed");
+                              let mut st = state_c.lock().expect("server state poisoned");
+                              st.handshaking.remove(&conn_id);
+                              return;
+                          }
+                      };
+
+                      if let Some(max) = limit
+                          && active_c.load(Ordering::SeqCst) as usize >= max
+                      {
+                          let mut st = state_c.lock().expect("server state poisoned");
+                          st.handshaking.remove(&conn_id);
+                          return;
+                      }
+
+                      let (tx, rx) = mpsc::unbounded_channel();
+                      let session = RpcSession::new(
+                          opts_c.meta.clone(),
+                          Some(remote_meta),
+                          encoder,
+                          opts_c.timeout.clone(),
+                          handle_c,
+                          tx,
+                      );
+                      let state_rm = Arc::clone(&state_c);
+                      let active_rm = Arc::clone(&active_c);
+                      let io = spawn_socket_io(
+                          Arc::clone(&session),
+                          reader,
+                          writer,
+                          decoder,
+                          rx,
+                          Some(Box::new(move || {
+                              let mut st = state_rm.lock().expect("server state poisoned");
+                              if st.clients.remove(&conn_id).is_some() {
+                                  active_rm.fetch_sub(1, Ordering::SeqCst);
+                              }
+                          })),
+                      );
+
+                      let mut st = state_c.lock().expect("server state poisoned");
+                      st.handshaking.remove(&conn_id);
+                      st.clients.insert(conn_id, (session, io));
+                      active_c.fetch_add(1, Ordering::SeqCst);
+                  });
+
+                  state.lock().expect("server state poisoned").handshaking.insert(conn_id, hs_task);
+              }
+          }
         }
-        Self {
-            handle: Arc::new(handle),
-            opts,
-            limit,
-            state: Arc::new(Mutex::new(ServerState {
-                next_conn_id: 1,
-                handshaking: HashMap::new(),
-                clients: HashMap::new(),
-            })),
-            shutdown: Arc::new(Notify::new()),
-            accept_task: Mutex::new(None),
-            local_addr: Mutex::new(None),
-            active_count: Arc::new(AtomicU64::new(0)),
-        }
-    }
+      });
+      *self.accept_task.lock().expect("accept task poisoned") = Some(task);
+      Ok(())
+    } else {
+      #[cfg(unix)]
+      {
+        let socket_path = crate::socket::address::resolve_unix_socket_path(path);
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = tokio::net::UnixListener::bind(&socket_path).map_err(|e| {
+          PhiliaError::new(
+            "BindError",
+            format!("Unix bind {} failed: {e}", socket_path.display()),
+          )
+        })?;
+        info!(path = %socket_path.display(), "unix socket server listening");
 
-    pub fn from_defaults(handle: HandleMap) -> Self {
-        Self::new(handle, ConnectOptions::default(), None)
-    }
+        let state = Arc::clone(&self.state);
+        let handle = Arc::clone(&self.handle);
+        let opts = self.opts.clone();
+        let limit = self.limit;
+        let shutdown = Arc::clone(&self.shutdown);
+        let active_count = Arc::clone(&self.active_count);
 
-    pub fn meta(&self) -> &MetaInfo {
-        &self.opts.meta
-    }
+        let task = tokio::spawn(async move {
+          loop {
+            tokio::select! {
+                () = shutdown.notified() => break,
+                accept_res = listener.accept() => {
+                    let (stream, _peer) = match accept_res {
+                        Ok(v) => v,
+                        Err(err) => {
+                            warn!(%err, "unix socket accept error");
+                            continue;
+                        }
+                    };
+                    if let Some(max) = limit
+                        && active_count.load(Ordering::SeqCst) as usize >= max
+                    {
+                        drop(stream);
+                        continue;
+                    }
 
-    pub fn local_addr(&self) -> Option<SocketAddr> {
-        *self.local_addr.lock().expect("local_addr poisoned")
-    }
+                    let conn_id = {
+                        let mut st = state.lock().expect("server state poisoned");
+                        let id = st.next_conn_id;
+                        st.next_conn_id += 1;
+                        id
+                    };
 
-    pub fn client_count(&self) -> usize {
-        self.state
-            .lock()
-            .expect("server state poisoned")
-            .clients
-            .len()
-    }
-
-    pub fn handshaking_count(&self) -> usize {
-        self.state
-            .lock()
-            .expect("server state poisoned")
-            .handshaking
-            .len()
-    }
-
-    /// Return a snapshot of active connected client sessions for server->client RPC.
-    pub fn clients(&self) -> Vec<Arc<RpcSession>> {
-        self.state
-            .lock()
-            .expect("server state poisoned")
-            .clients
-            .values()
-            .map(|(s, _)| Arc::clone(s))
-            .collect()
-    }
-
-    pub async fn listen(&self, path: &str) -> Result<()> {
-        if path.starts_with("tcp://") {
-            let (host, port) = parse_tcp_address(path)?;
-            let bind_host = if host.is_empty() { "0.0.0.0" } else { &host };
-            let addr = if bind_host.contains(':') && !bind_host.starts_with('[') {
-                format!("[{bind_host}]:{port}")
-            } else {
-                format!("{bind_host}:{port}")
-            };
-            let listener = TcpListener::bind(&addr).await.map_err(|e| {
-                PhiliaError::new("BindError", format!("TCP bind {addr} failed: {e}"))
-            })?;
-            let bound = listener.local_addr().ok();
-            *self.local_addr.lock().expect("local_addr poisoned") = bound;
-            info!(?bound, "socket server listening");
-
-            let state = Arc::clone(&self.state);
-            let handle = Arc::clone(&self.handle);
-            let opts = self.opts.clone();
-            let limit = self.limit;
-            let shutdown = Arc::clone(&self.shutdown);
-            let active_count = Arc::clone(&self.active_count);
-
-            let task = tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        () = shutdown.notified() => break,
-                        accept_res = listener.accept() => {
-                            let (stream, peer) = match accept_res {
-                                Ok(v) => v,
-                                Err(err) => {
-                                    warn!(%err, "socket accept error");
-                                    continue;
-                                }
-                            };
-                            let _ = stream.set_nodelay(true);
-                            if let Some(max) = limit
-                                && active_count.load(Ordering::SeqCst) as usize >= max
-                            {
-                                warn!(%peer, max, "connection limit reached, dropping peer");
-                                drop(stream);
-                                continue;
-                            }
-
-                            let conn_id = {
-                                let mut st = state.lock().expect("server state poisoned");
-                                let id = st.next_conn_id;
-                                st.next_conn_id += 1;
-                                id
-                            };
-
-                            let state_c = Arc::clone(&state);
-                            let handle_c = Arc::clone(&handle);
-                            let opts_c = opts.clone();
-                            let active_c = Arc::clone(&active_count);
-                            let hs_task = tokio::spawn(async move {
-                                let (mut reader, mut writer) = stream.into_split();
-                                let mut decoder = FrameDecoder::new();
-                                let hs = perform_socket_handshake(
-                                    &mut reader,
-                                    &mut writer,
-                                    &mut decoder,
-                                    &opts_c.meta,
-                                    opts_c.timeout.send,
-                                )
-                                .await;
-                                let (remote_meta, encoder) = match hs {
-                                    Ok(v) => v,
-                                    Err(err) => {
-                                        debug!(%peer, %err, "socket handshake failed");
-                                        let mut st = state_c.lock().expect("server state poisoned");
-                                        st.handshaking.remove(&conn_id);
-                                        return;
-                                    }
-                                };
-
-                                if let Some(max) = limit
-                                    && active_c.load(Ordering::SeqCst) as usize >= max
-                                {
-                                    let mut st = state_c.lock().expect("server state poisoned");
-                                    st.handshaking.remove(&conn_id);
-                                    return;
-                                }
-
-                                let (tx, rx) = mpsc::unbounded_channel();
-                                let session = RpcSession::new(
-                                    opts_c.meta.clone(),
-                                    Some(remote_meta),
-                                    encoder,
-                                    opts_c.timeout.clone(),
-                                    handle_c,
-                                    tx,
-                                );
-                                let state_rm = Arc::clone(&state_c);
-                                let active_rm = Arc::clone(&active_c);
-                                let io = spawn_socket_io(
-                                    Arc::clone(&session),
-                                    reader,
-                                    writer,
-                                    decoder,
-                                    rx,
-                                    Some(Box::new(move || {
-                                        let mut st = state_rm.lock().expect("server state poisoned");
-                                        if st.clients.remove(&conn_id).is_some() {
-                                            active_rm.fetch_sub(1, Ordering::SeqCst);
-                                        }
-                                    })),
-                                );
-
+                    let state_c = Arc::clone(&state);
+                    let handle_c = Arc::clone(&handle);
+                    let opts_c = opts.clone();
+                    let active_c = Arc::clone(&active_count);
+                    let hs_task = tokio::spawn(async move {
+                        let (mut reader, mut writer) = stream.into_split();
+                        let mut decoder = FrameDecoder::new();
+                        let hs = perform_socket_handshake(
+                            &mut reader,
+                            &mut writer,
+                            &mut decoder,
+                            &opts_c.meta,
+                            opts_c.timeout.send,
+                        )
+                        .await;
+                        let (remote_meta, encoder) = match hs {
+                            Ok(v) => v,
+                            Err(err) => {
+                                debug!(%err, "unix handshake failed");
                                 let mut st = state_c.lock().expect("server state poisoned");
                                 st.handshaking.remove(&conn_id);
-                                st.clients.insert(conn_id, (session, io));
-                                active_c.fetch_add(1, Ordering::SeqCst);
-                            });
-
-                            state.lock().expect("server state poisoned").handshaking.insert(conn_id, hs_task);
-                        }
-                    }
-                }
-            });
-            *self.accept_task.lock().expect("accept task poisoned") = Some(task);
-            Ok(())
-        } else {
-            #[cfg(unix)]
-            {
-                let socket_path = crate::socket::address::resolve_unix_socket_path(path);
-                let _ = std::fs::remove_file(&socket_path);
-                let listener = tokio::net::UnixListener::bind(&socket_path).map_err(|e| {
-                    PhiliaError::new(
-                        "BindError",
-                        format!("Unix bind {} failed: {e}", socket_path.display()),
-                    )
-                })?;
-                info!(path = %socket_path.display(), "unix socket server listening");
-
-                let state = Arc::clone(&self.state);
-                let handle = Arc::clone(&self.handle);
-                let opts = self.opts.clone();
-                let limit = self.limit;
-                let shutdown = Arc::clone(&self.shutdown);
-                let active_count = Arc::clone(&self.active_count);
-
-                let task = tokio::spawn(async move {
-                    loop {
-                        tokio::select! {
-                            () = shutdown.notified() => break,
-                            accept_res = listener.accept() => {
-                                let (stream, _peer) = match accept_res {
-                                    Ok(v) => v,
-                                    Err(err) => {
-                                        warn!(%err, "unix socket accept error");
-                                        continue;
-                                    }
-                                };
-                                if let Some(max) = limit
-                                    && active_count.load(Ordering::SeqCst) as usize >= max
-                                {
-                                    drop(stream);
-                                    continue;
-                                }
-
-                                let conn_id = {
-                                    let mut st = state.lock().expect("server state poisoned");
-                                    let id = st.next_conn_id;
-                                    st.next_conn_id += 1;
-                                    id
-                                };
-
-                                let state_c = Arc::clone(&state);
-                                let handle_c = Arc::clone(&handle);
-                                let opts_c = opts.clone();
-                                let active_c = Arc::clone(&active_count);
-                                let hs_task = tokio::spawn(async move {
-                                    let (mut reader, mut writer) = stream.into_split();
-                                    let mut decoder = FrameDecoder::new();
-                                    let hs = perform_socket_handshake(
-                                        &mut reader,
-                                        &mut writer,
-                                        &mut decoder,
-                                        &opts_c.meta,
-                                        opts_c.timeout.send,
-                                    )
-                                    .await;
-                                    let (remote_meta, encoder) = match hs {
-                                        Ok(v) => v,
-                                        Err(err) => {
-                                            debug!(%err, "unix handshake failed");
-                                            let mut st = state_c.lock().expect("server state poisoned");
-                                            st.handshaking.remove(&conn_id);
-                                            return;
-                                        }
-                                    };
-                                    let (tx, rx) = mpsc::unbounded_channel();
-                                    let session = RpcSession::new(
-                                        opts_c.meta.clone(),
-                                        Some(remote_meta),
-                                        encoder,
-                                        opts_c.timeout.clone(),
-                                        handle_c,
-                                        tx,
-                                    );
-                                    let state_rm = Arc::clone(&state_c);
-                                    let active_rm = Arc::clone(&active_c);
-                                    let io = spawn_socket_io(
-                                        Arc::clone(&session),
-                                        reader,
-                                        writer,
-                                        decoder,
-                                        rx,
-                                        Some(Box::new(move || {
-                                            let mut st = state_rm.lock().expect("server state poisoned");
-                                            if st.clients.remove(&conn_id).is_some() {
-                                                active_rm.fetch_sub(1, Ordering::SeqCst);
-                                            }
-                                        })),
-                                    );
-                                    let mut st = state_c.lock().expect("server state poisoned");
-                                    st.handshaking.remove(&conn_id);
-                                    st.clients.insert(conn_id, (session, io));
-                                    active_c.fetch_add(1, Ordering::SeqCst);
-                                });
-                                state.lock().expect("server state poisoned").handshaking.insert(conn_id, hs_task);
+                                return;
                             }
-                        }
-                    }
-                    let _ = std::fs::remove_file(&socket_path);
-                });
-                *self.accept_task.lock().expect("accept task poisoned") = Some(task);
-                Ok(())
+                        };
+                        let (tx, rx) = mpsc::unbounded_channel();
+                        let session = RpcSession::new(
+                            opts_c.meta.clone(),
+                            Some(remote_meta),
+                            encoder,
+                            opts_c.timeout.clone(),
+                            handle_c,
+                            tx,
+                        );
+                        let state_rm = Arc::clone(&state_c);
+                        let active_rm = Arc::clone(&active_c);
+                        let io = spawn_socket_io(
+                            Arc::clone(&session),
+                            reader,
+                            writer,
+                            decoder,
+                            rx,
+                            Some(Box::new(move || {
+                                let mut st = state_rm.lock().expect("server state poisoned");
+                                if st.clients.remove(&conn_id).is_some() {
+                                    active_rm.fetch_sub(1, Ordering::SeqCst);
+                                }
+                            })),
+                        );
+                        let mut st = state_c.lock().expect("server state poisoned");
+                        st.handshaking.remove(&conn_id);
+                        st.clients.insert(conn_id, (session, io));
+                        active_c.fetch_add(1, Ordering::SeqCst);
+                    });
+                    state.lock().expect("server state poisoned").handshaking.insert(conn_id, hs_task);
+                }
             }
-            #[cfg(not(unix))]
-            {
-                Err(PhiliaError::new(
-                    "BindError",
-                    "Unix domain sockets are not supported on this platform",
-                ))
-            }
-        }
+          }
+          let _ = std::fs::remove_file(&socket_path);
+        });
+        *self.accept_task.lock().expect("accept task poisoned") = Some(task);
+        Ok(())
+      }
+      #[cfg(not(unix))]
+      {
+        Err(PhiliaError::new(
+          "BindError",
+          "Unix domain sockets are not supported on this platform",
+        ))
+      }
     }
+  }
 
-    pub async fn close(&self) {
-        self.shutdown.notify_waiters();
-        let accept_task = self
-            .accept_task
-            .lock()
-            .expect("accept task poisoned")
-            .take();
-        if let Some(task) = accept_task {
-            task.abort();
-            let _ = task.await;
-        }
-        let (handshaking, clients) = {
-            let mut st = self.state.lock().expect("server state poisoned");
-            let hs: Vec<JoinHandle<()>> = st.handshaking.drain().map(|(_, h)| h).collect();
-            let cl: Vec<(Arc<RpcSession>, JoinHandle<()>)> =
-                st.clients.drain().map(|(_, pair)| pair).collect();
-            (hs, cl)
-        };
-        for h in handshaking {
-            h.abort();
-            let _ = h.await;
-        }
-        for (session, io) in clients {
-            session.close();
-            io.abort();
-            let _ = io.await;
-        }
-        self.active_count.store(0, Ordering::SeqCst);
-        info!("socket server closed");
+  pub async fn close(&self) {
+    self.shutdown.notify_waiters();
+    let accept_task = self
+      .accept_task
+      .lock()
+      .expect("accept task poisoned")
+      .take();
+    if let Some(task) = accept_task {
+      task.abort();
+      let _ = task.await;
     }
+    let (handshaking, clients) = {
+      let mut st = self.state.lock().expect("server state poisoned");
+      let hs: Vec<JoinHandle<()>> = st.handshaking.drain().map(|(_, h)| h).collect();
+      let cl: Vec<(Arc<RpcSession>, JoinHandle<()>)> =
+        st.clients.drain().map(|(_, pair)| pair).collect();
+      (hs, cl)
+    };
+    for h in handshaking {
+      h.abort();
+      let _ = h.await;
+    }
+    for (session, io) in clients {
+      session.close();
+      io.abort();
+      let _ = io.await;
+    }
+    self.active_count.store(0, Ordering::SeqCst);
+    info!("socket server closed");
+  }
 }
