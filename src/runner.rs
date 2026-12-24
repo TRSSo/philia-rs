@@ -334,6 +334,15 @@ pub async fn spawn_background_project(
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::piped());
+  #[cfg(windows)]
+  {
+    // CREATE_NEW_PROCESS_GROUP (0x00000200) | CREATE_NO_WINDOW (0x08000000)
+    cmd.creation_flags(0x0000_0200 | 0x0800_0000);
+  }
+  #[cfg(unix)]
+  {
+    cmd.process_group(0);
+  }
 
   let mut child = cmd
     .spawn()
@@ -377,7 +386,7 @@ pub async fn stop_background_project(project_dir: &Path) -> Result<()> {
   client.stop().await?;
   client.close().await;
 
-  for _ in 0..30 {
+  for _ in 0..60 {
     if !ManagerClient::is_project_running(project_dir).await {
       return Ok(());
     }
@@ -400,7 +409,11 @@ fn resolve_philia_rs_executable() -> Result<PathBuf> {
   } else {
     "philia-rs"
   };
-  if current.file_name().and_then(|n| n.to_str()) == Some(bin_name) {
+  if current
+    .file_name()
+    .and_then(|n| n.to_str())
+    .is_some_and(|n| n.eq_ignore_ascii_case(bin_name))
+  {
     return Ok(current);
   }
   for ancestor in current.ancestors().skip(1) {
@@ -416,4 +429,27 @@ fn resolve_philia_rs_executable() -> Result<PathBuf> {
     }
   }
   Ok(current)
+}
+
+/// Wait for either Ctrl-C (`SIGINT` / Windows `CTRL_C_EVENT`) or Unix `SIGTERM`.
+pub async fn wait_shutdown_signal() {
+  #[cfg(unix)]
+  {
+    let mut sigterm =
+      tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    tokio::select! {
+      _ = tokio::signal::ctrl_c() => {}
+      _ = async {
+        if let Some(ref mut s) = sigterm {
+          let _ = s.recv().await;
+        } else {
+          std::future::pending::<()>().await;
+        }
+      } => {}
+    }
+  }
+  #[cfg(not(unix))]
+  {
+    let _ = tokio::signal::ctrl_c().await;
+  }
 }

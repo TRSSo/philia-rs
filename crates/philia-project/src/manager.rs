@@ -273,7 +273,7 @@ impl ProjectManager {
     Ok(srv)
   }
 
-  pub async fn stop(&self) -> Result<()> {
+  async fn stop_project_only(&self) -> Result<()> {
     let res = {
       let mut running = self.running.lock().await;
       if !*running {
@@ -300,18 +300,16 @@ impl ProjectManager {
         Some(r)
       }
     };
-
-    self.stop_notify.notify_waiters();
-
-    if let Some(host) = self.rpc_host.lock().await.take() {
-      // Allow in-flight RPC "stop" reply frame to flush before tearing down listener.
-      tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        host.close().await;
-      });
-    }
-
     res.unwrap_or(Ok(()))
+  }
+
+  pub async fn stop(&self) -> Result<()> {
+    let res = self.stop_project_only().await;
+    if let Some(host) = self.rpc_host.lock().await.take() {
+      host.close().await;
+    }
+    self.stop_notify.notify_waiters();
+    res
   }
 
   pub async fn restart(&self) -> Result<()> {
@@ -349,7 +347,17 @@ impl ManagerRpcDispatcher {
 
     match method {
       "stop" => {
-        self.manager.stop().await?;
+        self.manager.stop_project_only().await?;
+        let mgr = Arc::clone(&self.manager);
+        tokio::spawn(async move {
+          // Allow the RPC "stop" response frame to flush before tearing down the Manager listener
+          // and releasing wait_stopped() in foreground/daemon runners.
+          tokio::time::sleep(Duration::from_millis(25)).await;
+          if let Some(host) = mgr.rpc_host.lock().await.take() {
+            host.close().await;
+          }
+          mgr.stop_notify.notify_waiters();
+        });
         Ok(Value::Null)
       }
       "closeConsole" => {

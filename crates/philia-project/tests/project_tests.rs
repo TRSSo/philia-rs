@@ -801,3 +801,77 @@ philia:
 
   let _ = std::fs::remove_dir_all(&ws_root);
 }
+
+#[test]
+fn test_cross_platform_socket_shorthand_manifest_compat_and_ansi_stripping() {
+  use philia_project::{
+    LoggerLevel, PluginBuildStatus, discover_workspace_plugins, executable_filename,
+    resolve_client_socket_entry, resolve_rust_plugin_binary, strip_ansi_escapes,
+  };
+
+  // 1. ANSI CSI & OSC stripping
+  let colored = "\x1b[2m2026-12-25T00:00:00Z\x1b[0m \x1b[32m INFO\x1b[0m bot: ready\r";
+  assert_eq!(
+    strip_ansi_escapes(colored),
+    "2026-12-25T00:00:00Z  INFO bot: ready"
+  );
+  let osc = "\x1b]0;Window Title\x07[WARN] disk high";
+  assert_eq!(strip_ansi_escapes(osc), "[WARN] disk high");
+  let _ = LoggerLevel::WARN;
+
+  // 2. executable_filename idempotence
+  let exe1 = executable_filename("my-plugin");
+  assert_eq!(executable_filename(&exe1), exe1);
+  if cfg!(windows) {
+    assert_eq!(executable_filename("MY-PLUGIN.EXE"), "MY-PLUGIN.EXE");
+  }
+
+  // 3. Peer `Impl\CustomBot` backslash shorthand & custom server `philia.path` resolution
+  let ws = std::env::temp_dir().join(format!("philia-xplat-{}", philia_util::new_ulid()));
+  let impl_dir = ws.join("Project/Impl/CustomBot");
+  let app_dir = ws.join("Project/App/MyApp");
+  std::fs::create_dir_all(&impl_dir).unwrap();
+  std::fs::create_dir_all(&app_dir).unwrap();
+  std::fs::write(
+    impl_dir.join("config.yml"),
+    "id: i1\nname: Milky\nserver: http://127.0.0.1:3000\nphilia:\n  name: Philia\n  type: Socket\n  role: Server\n  path: CustomSock\n",
+  )
+  .unwrap();
+
+  let resolved_win_sep = resolve_client_socket_entry(r"Impl\CustomBot", "Philia", Some(&app_dir));
+  assert!(
+    resolved_win_sep.ends_with("CustomSock"),
+    "expected custom server socket path, got {resolved_win_sep}"
+  );
+
+  // 4. `type = "both"` and `philia.json` manifest discovery + binary discovery
+  let plug_dir = ws.join("plugin/dual-plugin");
+  std::fs::create_dir_all(plug_dir.join("bin")).unwrap();
+  std::fs::write(
+    plug_dir.join("Cargo.toml"),
+    "[package]\nname = \"dual_plugin\"\nversion = \"0.2.0\"\nedition = \"2024\"\n",
+  )
+  .unwrap();
+  std::fs::write(
+    plug_dir.join("philia.json"),
+    r#"{"type":"both","desc":"Dual role plugin","args":["run","{dir}"]}"#,
+  )
+  .unwrap();
+  let prebuilt_bin = plug_dir
+    .join("bin")
+    .join(executable_filename("dual-plugin"));
+  std::fs::write(&prebuilt_bin, b"stub").unwrap();
+
+  let (bin_found, status) = resolve_rust_plugin_binary(&plug_dir, "dual_plugin");
+  assert_eq!(status, PluginBuildStatus::Prebuilt);
+  assert_eq!(bin_found.as_deref(), Some(prebuilt_bin.as_path()));
+
+  let list = discover_workspace_plugins(&ws);
+  assert_eq!(list.len(), 1);
+  assert!(list[0].supports_kind(ProjectKind::App));
+  assert!(list[0].supports_kind(ProjectKind::Impl));
+  assert_eq!(list[0].description, "Dual role plugin");
+  assert_eq!(list[0].default_args, vec!["run", "{dir}"]);
+
+  let _ = std::fs::remove_dir_all(&ws);
+}

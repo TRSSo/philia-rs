@@ -522,7 +522,7 @@ description = "Rust Worker Binary Plugin"
     let stub_bin = rs_plugin_dir.join("target/debug/rs-worker");
     std::fs::write(
       &stub_bin,
-      "#!/bin/sh\necho \"rs-worker booted with config=$1\"\ntrap 'exit 0' TERM INT\nwhile :; do sleep 1; done\n",
+      "#!/bin/sh\nprintf '\\033[32m INFO\\033[0m rs-worker booted args=%s\\n' \"$*\"\ntrap 'exit 0' TERM INT\nwhile :; do sleep 1; done\n",
     )
     .unwrap();
     let mut perms = std::fs::metadata(&stub_bin).unwrap().permissions();
@@ -609,6 +609,10 @@ philia:
     assert!(
       transcript.contains("Started project 'WorkerOne'"),
       "Project start should succeed:\n{transcript}"
+    );
+    assert!(
+      transcript.contains("rs-worker booted") && !transcript.contains("\x1b[32m"),
+      "Logs should be captured and ANSI-stripped cleanly:\n{transcript}"
     );
     assert!(
       transcript.contains("Stopped project 'WorkerOne'"),

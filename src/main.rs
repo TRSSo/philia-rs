@@ -9,7 +9,7 @@ use philia_rs::project::{
 use philia_rs::protocol::TtyImpl;
 use philia_rs::runner::{
   load_project_from_config, resolve_config_path_arg, spawn_background_project,
-  stop_background_project, validate_project_config_file,
+  stop_background_project, validate_project_config_file, wait_shutdown_signal,
 };
 use philia_rs::tui::{PhiliaTui, StdioTuiIo};
 use philia_rs::util::{PhiliaError, Result};
@@ -240,7 +240,7 @@ async fn run_cli(cli: Cli) -> Result<()> {
         return Ok(());
       }
       tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
+        () = wait_shutdown_signal() => {}
         () = manager.wait_stopped() => {}
       }
       manager.stop().await?;

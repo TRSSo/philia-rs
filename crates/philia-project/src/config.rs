@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use philia_connect::{
   ConnectOptions, MetaInfo, TimeoutConfig, parse_tcp_address,
-  socket::address::normalize_lexical_path,
+  socket::address::{normalize_lexical_path, strip_ipc_uri_prefix},
 };
 use philia_util::{PhiliaError, Result, new_ulid};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -398,17 +398,15 @@ impl PhiliaRpcConfig {
 /// Resolve a local Socket address against `base_dir` (when relative) with lexical normalization.
 pub fn resolve_local_socket_target(raw: &str, base_dir: Option<&Path>) -> String {
   let trimmed = raw.trim();
-  if trimmed.starts_with("tcp://") || trimmed.starts_with('\0') {
+  if trimmed.starts_with("tcp://")
+    || trimmed.starts_with('\0')
+    || trimmed.starts_with(r"\?\pipe")
+    || trimmed.starts_with(r"\.\pipe")
+  {
     return trimmed.to_string();
   }
   let is_explicit_unix = trimmed.starts_with("unix://");
-  let unprefixed = if let Some(rest) = trimmed.strip_prefix("unix://") {
-    PathBuf::from(rest)
-  } else if trimmed.starts_with("file://") {
-    philia_util::file_uri_to_path(trimmed)
-  } else {
-    PathBuf::from(trimmed)
-  };
+  let unprefixed = strip_ipc_uri_prefix(trimmed);
 
   let abs = if unprefixed.is_absolute() {
     unprefixed
@@ -432,26 +430,70 @@ pub fn resolve_local_socket_target(raw: &str, base_dir: Option<&Path>) -> String
   }
 }
 
-/// Resolve a client Socket entry, handling TypeScript `Impl/<name>` / `App/<name>` project
-/// references (`<ProjectRoot>/{Impl|App}/<name>/<rpc_name>`) in addition to `tcp://` and `file://`.
+fn resolve_target_project_server_socket(
+  target_project_dir: &Path,
+  default_rpc_name: &str,
+) -> String {
+  if let Some(cfg_path) = resolve_project_config_file(target_project_dir)
+    && let Ok(content) = std::fs::read_to_string(&cfg_path)
+    && let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&content)
+    && let Some(philia_val) = doc.get("philia")
+  {
+    if let Some(port) = philia_val
+      .get("path")
+      .and_then(serde_yaml_ng::Value::as_u64)
+      && let Ok(p) = u16::try_from(port)
+      && p >= 1
+    {
+      return format!("tcp://127.0.0.1:{p}");
+    }
+    if let Some(server_path) = philia_val
+      .get("path")
+      .and_then(serde_yaml_ng::Value::as_str)
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+    {
+      return resolve_local_socket_target(server_path, Some(target_project_dir));
+    }
+    if let Some(server_name) = philia_val
+      .get("name")
+      .and_then(serde_yaml_ng::Value::as_str)
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+    {
+      return resolve_local_socket_target(server_name, Some(target_project_dir));
+    }
+  }
+  let candidate = target_project_dir.join(default_rpc_name);
+  normalize_lexical_path(&candidate)
+    .to_string_lossy()
+    .into_owned()
+}
+
+/// Resolve a client Socket entry, handling TypeScript `Impl/<name>` / `App/<name>` (and Windows
+/// `Impl\<name>` / `App\<name>`) project references (`<ProjectRoot>/{Impl|App}/<name>/<rpc_name>`)
+/// in addition to `tcp://`, `unix://`, `file://`, and Windows Named Pipes.
 pub fn resolve_client_socket_entry(raw: &str, rpc_name: &str, base_dir: Option<&Path>) -> String {
   let trimmed = raw.trim();
-  if trimmed.starts_with("tcp://") || trimmed.starts_with('\0') {
+  if trimmed.starts_with("tcp://")
+    || trimmed.starts_with('\0')
+    || trimmed.starts_with(r"\?\pipe")
+    || trimmed.starts_with(r"\.\pipe")
+  {
     return trimmed.to_string();
   }
   if trimmed.starts_with("file://") || trimmed.starts_with("unix://") {
     return resolve_local_socket_target(trimmed, base_dir);
   }
-  if let Some((kind_dir, proj_name)) = trimmed.split_once('/')
+  let slash_norm = trimmed.replace('\\', "/");
+  if let Some((kind_dir, proj_name)) = slash_norm.split_once('/')
     && matches!(kind_dir, "Impl" | "App")
     && !proj_name.is_empty()
     && !proj_name.contains('/')
     && let Some(project_root) = find_project_root(base_dir)
   {
-    let candidate = project_root.join(kind_dir).join(proj_name).join(rpc_name);
-    return normalize_lexical_path(&candidate)
-      .to_string_lossy()
-      .into_owned();
+    let target_project_dir = project_root.join(kind_dir).join(proj_name);
+    return resolve_target_project_server_socket(&target_project_dir, rpc_name);
   }
   resolve_local_socket_target(trimmed, base_dir)
 }
@@ -792,10 +834,16 @@ impl ConfigBuilder {
         if s.starts_with("tcp://")
           || s.starts_with("file://")
           || s.starts_with("unix://")
-          || s.starts_with("Impl/")
-          || s.starts_with("App/")
+          || s.starts_with(r"\?\pipe")
+          || s.starts_with(r"\.\pipe")
         {
           s.to_string()
+        } else if s.starts_with("Impl/")
+          || s.starts_with("App/")
+          || s.starts_with(r"Impl")
+          || s.starts_with(r"App")
+        {
+          s.replace('\\', "/")
         } else {
           format!("file://{s}")
         }

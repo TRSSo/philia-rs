@@ -48,21 +48,153 @@ pub fn parse_tcp_address(path: &str) -> Result<(String, u16)> {
   Ok((host, port))
 }
 
+/// Pure string-based Windows lexical path normalizer (`path.win32.resolve` semantics),
+/// handling drive letters (`C:\` / `c:/`), UNC paths (`\\server\share\...`), mixed `/` and `\`
+/// separators, `.` / `..` segments, and trailing slashes identically across all host platforms.
+pub fn normalize_windows_lexical_str(raw: &str) -> String {
+  let replaced = raw.replace('/', "\\");
+  let bytes = replaced.as_bytes();
+
+  let (prefix, rest, rooted) = if let Some(after_unc) = replaced.strip_prefix(r"\\") {
+    if after_unc.starts_with(r"?\") || after_unc.starts_with(r".\") {
+      return replaced;
+    }
+    let mut parts = after_unc.splitn(3, '\\');
+    let server = parts.next().unwrap_or("");
+    let share = parts.next().unwrap_or("");
+    let tail = parts.next().unwrap_or("");
+    if !server.is_empty() && !share.is_empty() {
+      (format!(r"\\{server}\{share}"), tail, true)
+    } else if !server.is_empty() {
+      (format!(r"\\{server}"), "", true)
+    } else {
+      (String::new(), after_unc, true)
+    }
+  } else if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+    let drive = format!("{}:", bytes[0] as char);
+    let after_drive = &replaced[2..];
+    if let Some(stripped) = after_drive.strip_prefix('\\') {
+      (drive, stripped, true)
+    } else {
+      (drive, after_drive, false)
+    }
+  } else if let Some(stripped) = replaced.strip_prefix('\\') {
+    (String::new(), stripped, true)
+  } else {
+    (String::new(), replaced.as_str(), false)
+  };
+
+  let mut segments: Vec<&str> = Vec::new();
+  for seg in rest.split('\\') {
+    if seg.is_empty() || seg == "." {
+      continue;
+    }
+    if seg == ".." {
+      if let Some(last) = segments.last().copied()
+        && last != ".."
+      {
+        segments.pop();
+        continue;
+      }
+      if !rooted {
+        segments.push("..");
+      }
+    } else {
+      segments.push(seg);
+    }
+  }
+
+  let joined = segments.join("\\");
+  if rooted {
+    if prefix.starts_with(r"\\") {
+      if joined.is_empty() {
+        format!(r"{prefix}\")
+      } else {
+        format!(r"{prefix}\{joined}")
+      }
+    } else if joined.is_empty() {
+      format!(r"{prefix}\")
+    } else {
+      format!(r"{prefix}\{joined}")
+    }
+  } else if !prefix.is_empty() {
+    if joined.is_empty() {
+      prefix
+    } else {
+      format!("{prefix}{joined}")
+    }
+  } else if joined.is_empty() {
+    ".".to_string()
+  } else {
+    joined
+  }
+}
+
+/// Format an already-resolved or raw path into a Windows Named Pipe address matching
+/// Node.js `Philia` (`\\?\pipe\<Path.resolve(path)>`).
+pub fn format_windows_named_pipe(resolved_win_path: &str) -> String {
+  if resolved_win_path.starts_with(r"\\?\pipe\") || resolved_win_path.starts_with(r"\\.\pipe\") {
+    return resolved_win_path.to_string();
+  }
+  let normalized = normalize_windows_lexical_str(resolved_win_path);
+  let trimmed = if let Some(unc_body) = normalized.strip_prefix(r"\\") {
+    unc_body.trim_end_matches('\\')
+  } else {
+    let bytes = normalized.as_bytes();
+    if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+      normalized.as_str()
+    } else {
+      normalized.trim_end_matches('\\')
+    }
+  };
+  format!(r"\\?\pipe\{trimmed}")
+}
+
+/// Strip `unix://` or `file://` URI scheme from an IPC target string, properly decoding
+/// RFC 8089 `file:///C:/...` and `unix:///C:/...` drive-letter paths as well as `file:///tmp/...`.
+pub fn strip_ipc_uri_prefix(raw: &str) -> PathBuf {
+  let no_nul = raw.strip_prefix('\0').unwrap_or(raw);
+  if let Some(rest) = no_nul.strip_prefix("unix://") {
+    #[cfg(windows)]
+    {
+      if let Some(stripped) = rest.strip_prefix('/') {
+        let b = stripped.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+          return PathBuf::from(stripped);
+        }
+      }
+    }
+    return PathBuf::from(rest);
+  }
+  if no_nul.starts_with("file://") {
+    return philia_util::file_uri_to_path(no_nul);
+  }
+  PathBuf::from(no_nul)
+}
+
 /// Lexically normalize `.` and `..` components without requiring filesystem existence,
 /// matching Node.js `Path.resolve(path)` semantics for cross-TS/RS abstract UDS and Named Pipes.
 pub fn normalize_lexical_path(path: &Path) -> PathBuf {
+  #[cfg(windows)]
+  {
+    if let Some(s) = path.to_str() {
+      return PathBuf::from(normalize_windows_lexical_str(s));
+    }
+  }
+
   let mut out = PathBuf::new();
   for comp in path.components() {
     match comp {
       Component::Prefix(p) => out.push(p.as_os_str()),
       Component::RootDir => out.push(comp.as_os_str()),
       Component::CurDir => {}
-      Component::ParentDir => {
-        let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
-        if can_pop {
+      Component::ParentDir => match out.components().next_back() {
+        Some(Component::Normal(_)) => {
           out.pop();
         }
-      }
+        Some(Component::RootDir | Component::Prefix(_)) => {}
+        _ => out.push(".."),
+      },
       Component::Normal(seg) => out.push(seg),
     }
   }
@@ -73,17 +205,18 @@ pub fn normalize_lexical_path(path: &Path) -> PathBuf {
   }
 }
 
-/// Resolve a local IPC path (stripping optional `file://` or leading `\0`) against `current_dir()`
-/// with full lexical normalization matching TypeScript `Path.resolve(path)`.
+/// Resolve a local IPC path (stripping optional `file://`, `unix://`, or leading `\0`) against
+/// `current_dir()` with full lexical normalization matching TypeScript `Path.resolve(path)`.
 pub fn resolve_ipc_path(path: &str) -> PathBuf {
-  let no_nul = path.strip_prefix('\0').unwrap_or(path);
-  let trimmed = no_nul
-    .strip_prefix("file://")
-    .or_else(|| no_nul.strip_prefix("unix://"))
-    .unwrap_or(no_nul);
-  let p = Path::new(trimmed);
+  #[cfg(windows)]
+  {
+    if path.starts_with(r"\\?\pipe\") || path.starts_with(r"\\.\pipe\") {
+      return PathBuf::from(path);
+    }
+  }
+  let p = strip_ipc_uri_prefix(path);
   let joined = if p.is_absolute() {
-    p.to_path_buf()
+    p
   } else {
     std::env::current_dir().unwrap_or_default().join(p)
   };
@@ -93,6 +226,18 @@ pub fn resolve_ipc_path(path: &str) -> PathBuf {
 #[cfg(unix)]
 pub fn resolve_unix_socket_path(path: &str) -> PathBuf {
   resolve_ipc_path(path)
+}
+
+/// Remove an existing Unix socket file at `socket_path` only if it is an actual `S_IFSOCK` socket
+/// (never unlinking regular files or symlinks), matching TypeScript `lstatSync(path)?.isSocket()`.
+#[cfg(unix)]
+pub fn remove_stale_unix_socket(socket_path: &Path) {
+  use std::os::unix::fs::FileTypeExt;
+  if let Ok(meta) = std::fs::symlink_metadata(socket_path)
+    && meta.file_type().is_socket()
+  {
+    let _ = std::fs::remove_file(socket_path);
+  }
 }
 
 #[cfg(target_os = "linux")]
@@ -110,11 +255,10 @@ pub fn make_linux_abstract_addr(resolved: &Path) -> Result<std::os::unix::net::S
   })
 }
 
-#[cfg(windows)]
 pub fn resolve_windows_pipe_path(path: &str) -> String {
   if path.starts_with(r"\\?\pipe\") || path.starts_with(r"\\.\pipe\") {
     return path.to_string();
   }
   let resolved = resolve_ipc_path(path);
-  format!(r"\\?\pipe\{}", resolved.to_string_lossy())
+  format_windows_named_pipe(&resolved.to_string_lossy())
 }
