@@ -42,13 +42,19 @@ impl<E: RpcEndpoint> RpcApiClient<E> {
         Ok(())
     }
 
-    pub async fn receive_event(&self, event: Vec<EventSubscription>) -> Result<()> {
-        self.call_unit("receiveEvent", json!({ "event": event }))
+    pub async fn receive_event(
+        &self,
+        event: Vec<EventSubscription>,
+    ) -> Result<Vec<EventSubscription>> {
+        self.call_typed("receiveEvent", json!({ "event": event }))
             .await
     }
 
-    pub async fn unreceive_event(&self, event: Vec<EventSubscription>) -> Result<()> {
-        self.call_unit("unreceiveEvent", json!({ "event": event }))
+    pub async fn unreceive_event(
+        &self,
+        event: Vec<EventSubscription>,
+    ) -> Result<Vec<EventSubscription>> {
+        self.call_typed("unreceiveEvent", json!({ "event": event }))
             .await
     }
 }

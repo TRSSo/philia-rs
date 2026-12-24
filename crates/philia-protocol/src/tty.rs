@@ -361,12 +361,20 @@ impl TtyApi {
         Ok(())
     }
 
-    pub fn receive_event(&self, subs: Vec<EventSubscription>, endpoint: Arc<dyn RpcEndpoint>) {
-        self.event_router.receive(subs, endpoint);
+    pub fn receive_event(
+        &self,
+        subs: Vec<EventSubscription>,
+        endpoint: Arc<dyn RpcEndpoint>,
+    ) -> Vec<EventSubscription> {
+        self.event_router.receive(subs, endpoint)
     }
 
-    pub fn unreceive_event(&self, subs: Vec<EventSubscription>, endpoint_id: &str) {
-        self.event_router.unreceive(subs, endpoint_id);
+    pub fn unreceive_event(
+        &self,
+        subs: Vec<EventSubscription>,
+        endpoint_id: &str,
+    ) -> Vec<EventSubscription> {
+        self.event_router.unreceive(subs, endpoint_id)
     }
 
     pub async fn push_request(&self, event: PhiliaEvent) {

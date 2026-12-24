@@ -267,7 +267,10 @@ async fn tty_over_socket_rpc_drives_plugin_host_and_oicq_client() {
     }
     *oicq_slot.lock().await = Some(Arc::clone(&oicq));
 
-    conn.subscribe_all("onTtyEvent").await.unwrap();
+    let registered = conn.subscribe_all("onTtyEvent").await.unwrap();
+    assert_eq!(registered.len(), 3);
+    assert_eq!(conn.receive_event(vec![]).await.unwrap(), registered);
+    assert_eq!(conn.unreceive_event(vec![]).await.unwrap(), registered);
     let sent_ev = tty
         .dispatch_input("user", "/echo rust-workspace")
         .await
