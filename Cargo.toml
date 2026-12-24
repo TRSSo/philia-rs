@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 license = "LGPL-3.0"
 authors = ["TimeRainStarSky <Time.Rain.Star.Sky@Gmail.com>", "JD1433223 <ngj291457@163.com>"]
@@ -47,14 +47,14 @@ ulid = { version = "1", features = ["serde"] }
 url = "2"
 zstd = "0.13"
 
-philia-util = { version = "0.0.1", path = "crates/philia-util" }
-philia-connect = { version = "0.0.1", path = "crates/philia-connect" }
-philia-protocol = { version = "0.0.1", path = "crates/philia-protocol" }
-philia-onebot = { version = "0.0.1", path = "crates/philia-onebot" }
-philia-milky = { version = "0.0.1", path = "crates/philia-milky" }
-philia-oicq = { version = "0.0.1", path = "crates/philia-oicq" }
-philia-plugin = { version = "0.0.1", path = "crates/philia-plugin" }
-philia-project = { version = "0.0.1", path = "crates/philia-project" }
+philia-util = { version = "0.0.2", path = "crates/philia-util" }
+philia-connect = { version = "0.0.2", path = "crates/philia-connect" }
+philia-protocol = { version = "0.0.2", path = "crates/philia-protocol" }
+philia-onebot = { version = "0.0.2", path = "crates/philia-onebot" }
+philia-milky = { version = "0.0.2", path = "crates/philia-milky" }
+philia-oicq = { version = "0.0.2", path = "crates/philia-oicq" }
+philia-plugin = { version = "0.0.2", path = "crates/philia-plugin" }
+philia-project = { version = "0.0.2", path = "crates/philia-project" }
 
 [package]
 name = "philia-rs"
