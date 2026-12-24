@@ -565,3 +565,86 @@ async fn test_manager_rpc_dispatcher_error_cases() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn test_build_api_handle_map_receive_and_unreceive_event_returns_registered_list() {
+    let tty = Arc::new(philia_protocol::TtyApi::new(None));
+    let router = Arc::new(philia_protocol::EventRouter::new());
+    let handle = philia_project::build_api_handle_map(tty, Arc::clone(&router));
+
+    let ep1: Arc<dyn RpcEndpoint> = MockEndpoint::new("ep-1");
+    let ep2: Arc<dyn RpcEndpoint> = MockEndpoint::new("ep-2");
+
+    let empty = handle
+        .call("receiveEvent", json!({ "event": [] }), Arc::clone(&ep1))
+        .await
+        .unwrap();
+    assert_eq!(empty, json!([]));
+
+    let added = handle
+        .call(
+            "receiveEvent",
+            json!({
+                "event": [
+                    { "type": "message", "handle": "onMsg" },
+                    { "type": "notice", "scene": "group_increase", "handle": "onJoin" }
+                ]
+            }),
+            Arc::clone(&ep1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        added,
+        json!([
+            { "type": "message", "handle": "onMsg" },
+            { "type": "notice", "scene": "group_increase", "handle": "onJoin" }
+        ])
+    );
+
+    let ep2_added = handle
+        .call(
+            "receiveEvent",
+            json!({ "event": { "type": "request", "handle": "onReq" } }),
+            Arc::clone(&ep2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ep2_added, json!([{ "type": "request", "handle": "onReq" }]));
+
+    // Empty array queries current registered events for ep1 on both receiveEvent and unreceiveEvent
+    let queried_recv = handle
+        .call("receiveEvent", json!({ "event": [] }), Arc::clone(&ep1))
+        .await
+        .unwrap();
+    assert_eq!(queried_recv, added);
+
+    let queried_unrecv = handle
+        .call("unreceiveEvent", json!({ "event": [] }), Arc::clone(&ep1))
+        .await
+        .unwrap();
+    assert_eq!(queried_unrecv, added);
+
+    // Removing one subscription returns the remaining list for ep1 without affecting ep2
+    let remaining = handle
+        .call(
+            "unreceiveEvent",
+            json!({ "event": { "type": "message", "handle": "onMsg" } }),
+            Arc::clone(&ep1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        remaining,
+        json!([{ "type": "notice", "scene": "group_increase", "handle": "onJoin" }])
+    );
+
+    let ep2_queried = handle
+        .call("receiveEvent", json!({ "event": [] }), Arc::clone(&ep2))
+        .await
+        .unwrap();
+    assert_eq!(
+        ep2_queried,
+        json!([{ "type": "request", "handle": "onReq" }])
+    );
+}

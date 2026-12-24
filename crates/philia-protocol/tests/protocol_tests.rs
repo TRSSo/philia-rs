@@ -700,7 +700,28 @@ async fn rpc_client_dispatch_roundtrip_all_message_cache_request_and_raw_methods
 
 #[tokio::test]
 async fn rpc_client_receive_and_unreceive_event_payloads() {
-    let ep = RecordingEndpoint::new("ep_sub");
+    let router = Arc::new(EventRouter::new());
+    let router_cb = Arc::clone(&router);
+    let ep_target = RecordingEndpoint::new("ep_target");
+    let ep = Arc::new(RecordingEndpoint {
+        id: "ep_sub".to_string(),
+        open: AtomicBool::new(true),
+        fail: false,
+        calls: Mutex::new(Vec::new()),
+        on_request: Some(Arc::new(move |method, params| {
+            let subs: Vec<EventSubscription> =
+                serde_json::from_value(params.get("event").cloned().unwrap_or(Value::Null))
+                    .unwrap();
+            let list = match method.as_str() {
+                "receiveEvent" => {
+                    router_cb.receive(subs, Arc::clone(&ep_target) as Arc<dyn RpcEndpoint>)
+                }
+                "unreceiveEvent" => router_cb.unreceive(subs, ep_target.id()),
+                _ => unreachable!(),
+            };
+            Ok(serde_json::to_value(list).unwrap())
+        })),
+    });
     let client = RpcApiClient::new(Arc::clone(&ep));
     let sub = EventSubscription {
         event_type: "message".to_string(),
@@ -710,15 +731,37 @@ async fn rpc_client_receive_and_unreceive_event_payloads() {
         gid: None,
     };
 
-    client.receive_event(vec![sub.clone()]).await.unwrap();
-    client.unreceive_event(vec![sub]).await.unwrap();
+    assert_eq!(
+        client.receive_event(vec![]).await.unwrap(),
+        Vec::<EventSubscription>::new()
+    );
+    assert_eq!(
+        client.receive_event(vec![sub.clone()]).await.unwrap(),
+        vec![sub.clone()]
+    );
+    assert_eq!(
+        client.receive_event(vec![]).await.unwrap(),
+        vec![sub.clone()]
+    );
+    assert_eq!(
+        client.unreceive_event(vec![]).await.unwrap(),
+        vec![sub.clone()]
+    );
+    assert_eq!(
+        client.unreceive_event(vec![sub]).await.unwrap(),
+        Vec::<EventSubscription>::new()
+    );
 
     let calls = ep.calls();
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), 5);
     assert_eq!(calls[0].0, "receiveEvent");
-    assert_eq!(calls[0].1["event"][0]["handle"], "onMsg");
-    assert_eq!(calls[1].0, "unreceiveEvent");
-    assert_eq!(calls[1].1["event"][0]["scene"], "group");
+    assert_eq!(calls[0].1["event"], json!([]));
+    assert_eq!(calls[1].0, "receiveEvent");
+    assert_eq!(calls[1].1["event"][0]["handle"], "onMsg");
+    assert_eq!(calls[3].0, "unreceiveEvent");
+    assert_eq!(calls[3].1["event"], json!([]));
+    assert_eq!(calls[4].0, "unreceiveEvent");
+    assert_eq!(calls[4].1["event"][0]["scene"], "group");
 }
 
 #[tokio::test]
@@ -760,8 +803,40 @@ async fn event_router_deduplicates_and_unreceives_without_mutating_subs() {
         gid: None,
     };
 
-    router.receive(vec![sub.clone()], Arc::clone(&ep) as Arc<dyn RpcEndpoint>);
-    router.receive(vec![sub.clone()], Arc::clone(&ep) as Arc<dyn RpcEndpoint>);
+    assert!(
+        router
+            .receive(vec![], Arc::clone(&ep) as Arc<dyn RpcEndpoint>)
+            .is_empty()
+    );
+    assert_eq!(
+        router.receive(vec![sub.clone()], Arc::clone(&ep) as Arc<dyn RpcEndpoint>),
+        vec![sub.clone()]
+    );
+    assert_eq!(
+        router.receive(vec![sub.clone()], Arc::clone(&ep) as Arc<dyn RpcEndpoint>),
+        vec![sub.clone()]
+    );
+    assert_eq!(
+        router.receive(vec![], Arc::clone(&ep) as Arc<dyn RpcEndpoint>),
+        vec![sub.clone()]
+    );
+    assert_eq!(router.unreceive(vec![], "c1"), vec![sub.clone()]);
+
+    let ep2 = RecordingEndpoint::new("c2");
+    let sub2 = EventSubscription {
+        event_type: "notice".to_string(),
+        handle: "onNotice".to_string(),
+        scene: None,
+        uid: None,
+        gid: None,
+    };
+    assert_eq!(
+        router.receive(vec![sub2.clone()], Arc::clone(&ep2) as Arc<dyn RpcEndpoint>),
+        vec![sub2.clone()]
+    );
+    assert_eq!(router.list("c1"), vec![sub.clone()]);
+    assert_eq!(router.list("c2"), vec![sub2.clone()]);
+
     assert_eq!(sub.event_type, "message");
     assert_eq!(sub.scene.as_deref(), Some("user"));
     assert_eq!(router.subscriber_count("message.user"), 1);
@@ -772,9 +847,11 @@ async fn event_router_deduplicates_and_unreceives_without_mutating_subs() {
     assert_eq!(ep.calls().len(), 1);
     assert_eq!(ep.calls()[0].0, "onUserMsg");
 
-    router.unreceive(vec![sub.clone()], "c1");
+    assert!(router.unreceive(vec![sub.clone()], "c1").is_empty());
     assert!(!router.has_bucket("message.user"));
-    router.unreceive(vec![sub], "c1");
+    assert!(router.unreceive(vec![sub], "c1").is_empty());
+    assert_eq!(router.unreceive(vec![], "c2"), vec![sub2.clone()]);
+    assert!(router.unreceive(vec![sub2], "c2").is_empty());
     assert_eq!(router.bucket_count(), 0);
 }
 

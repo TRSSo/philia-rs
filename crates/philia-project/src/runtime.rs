@@ -48,8 +48,10 @@ pub fn build_api_handle_map(api: Arc<dyn PhiliaApi>, router: Arc<EventRouter>) -
         let router = Arc::clone(&r_sub);
         async move {
             let subs = parse_subscriptions(&params)?;
-            router.receive(subs, endpoint);
-            Ok(Value::Null)
+            let list = router.receive(subs, endpoint);
+            serde_json::to_value(list).map_err(|e| {
+                PhiliaError::msg(format!("failed to serialize event subscriptions: {e}"))
+            })
         }
     });
 
@@ -58,8 +60,10 @@ pub fn build_api_handle_map(api: Arc<dyn PhiliaApi>, router: Arc<EventRouter>) -
         let router = Arc::clone(&r_unsub);
         async move {
             let subs = parse_subscriptions(&params)?;
-            router.unreceive(subs, endpoint.id());
-            Ok(Value::Null)
+            let list = router.unreceive(subs, endpoint.id());
+            serde_json::to_value(list).map_err(|e| {
+                PhiliaError::msg(format!("failed to serialize event subscriptions: {e}"))
+            })
         }
     });
 
@@ -298,7 +302,35 @@ impl PhiliaRpcClientConn {
         }
     }
 
-    pub async fn subscribe_all(&self, handle_name: &str) -> Result<()> {
+    pub async fn receive_event(
+        &self,
+        event: Vec<EventSubscription>,
+    ) -> Result<Vec<EventSubscription>> {
+        let raw = self
+            .endpoint
+            .request_raw("receiveEvent", json!({ "event": event }))
+            .await?;
+        serde_json::from_value(raw).map_err(|e| {
+            PhiliaError::msg(format!("failed to deserialize receiveEvent response: {e}"))
+        })
+    }
+
+    pub async fn unreceive_event(
+        &self,
+        event: Vec<EventSubscription>,
+    ) -> Result<Vec<EventSubscription>> {
+        let raw = self
+            .endpoint
+            .request_raw("unreceiveEvent", json!({ "event": event }))
+            .await?;
+        serde_json::from_value(raw).map_err(|e| {
+            PhiliaError::msg(format!(
+                "failed to deserialize unreceiveEvent response: {e}"
+            ))
+        })
+    }
+
+    pub async fn subscribe_all(&self, handle_name: &str) -> Result<Vec<EventSubscription>> {
         let subs = vec![
             EventSubscription {
                 event_type: "message".into(),
@@ -322,10 +354,7 @@ impl PhiliaRpcClientConn {
                 gid: None,
             },
         ];
-        self.endpoint
-            .request_raw("receiveEvent", json!({ "event": subs }))
-            .await?;
-        Ok(())
+        self.receive_event(subs).await
     }
 
     pub async fn close(&self) {
