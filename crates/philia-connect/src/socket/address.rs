@@ -150,26 +150,95 @@ pub fn format_windows_named_pipe(resolved_win_path: &str) -> String {
   format!(r"\\?\pipe\{trimmed}")
 }
 
-/// Strip `unix://` or `file://` URI scheme from an IPC target string, properly decoding
-/// RFC 8089 `file:///C:/...` and `unix:///C:/...` drive-letter paths as well as `file:///tmp/...`.
-pub fn strip_ipc_uri_prefix(raw: &str) -> PathBuf {
+/// Returns `true` if `raw` (ignoring an optional leading `\0`) begins with `unix://` (ASCII case-insensitive).
+pub fn has_unix_uri_scheme(raw: &str) -> bool {
   let no_nul = raw.strip_prefix('\0').unwrap_or(raw);
-  if let Some(rest) = no_nul.strip_prefix("unix://") {
-    #[cfg(windows)]
-    {
-      if let Some(stripped) = rest.strip_prefix('/') {
-        let b = stripped.as_bytes();
-        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-          return PathBuf::from(stripped);
-        }
-      }
+  no_nul
+    .get(..7)
+    .is_some_and(|head| head.eq_ignore_ascii_case("unix://"))
+}
+
+fn format_drive_uri_body(drive: &str, windows_style: bool) -> String {
+  if drive.len() == 2 {
+    if windows_style {
+      format!(r"{drive}\")
+    } else {
+      format!("{drive}/")
     }
-    return PathBuf::from(rest);
+  } else if windows_style {
+    drive.replace('/', "\\")
+  } else {
+    drive.replace('\\', "/")
   }
-  if no_nul.starts_with("file://") {
-    return philia_util::file_uri_to_path(no_nul);
+}
+
+/// Strip `unix://` or `file://` URI scheme (and optional leading `\0`) from an IPC target string
+/// with UTF-8 percent-decoding, formatting Windows drive (`C:\...`) and UNC (`\\server\share\...`)
+/// paths according to `windows_style`.
+pub fn decode_ipc_uri_str(raw: &str, windows_style: bool) -> String {
+  let no_nul = raw.strip_prefix('\0').unwrap_or(raw);
+  if has_unix_uri_scheme(no_nul) {
+    let rest = &no_nul[7..];
+    if rest.is_empty() {
+      return String::new();
+    }
+    if (rest.starts_with("//") && !rest.starts_with("///")) || rest.starts_with(r"\\") {
+      let decoded = philia_util::percent_decode_utf8(&rest[2..]);
+      let trimmed = decoded.trim_start_matches(['/', '\\']);
+      if trimmed.is_empty() {
+        return "/".to_string();
+      }
+      return if windows_style {
+        format!(r"\\{}", trimmed.replace('/', "\\"))
+      } else {
+        format!("//{}", trimmed.replace('\\', "/"))
+      };
+    }
+
+    let after_host = if rest
+      .get(..9)
+      .is_some_and(|head| head.eq_ignore_ascii_case("localhost"))
+    {
+      let after_local = &rest[9..];
+      if after_local.is_empty() {
+        return "/".to_string();
+      }
+      if after_local.starts_with('/') || after_local.starts_with('\\') {
+        after_local
+      } else {
+        rest
+      }
+    } else {
+      rest
+    };
+
+    let decoded = philia_util::percent_decode_utf8(after_host);
+    if (decoded.starts_with('/') || decoded.starts_with('\\'))
+      && philia_util::has_windows_drive_prefix(&decoded[1..])
+    {
+      return format_drive_uri_body(&decoded[1..], windows_style);
+    }
+    if philia_util::has_windows_drive_prefix(&decoded) {
+      return format_drive_uri_body(&decoded, windows_style);
+    }
+    return decoded;
   }
-  PathBuf::from(no_nul)
+
+  if no_nul
+    .get(..7)
+    .is_some_and(|head| head.eq_ignore_ascii_case("file://"))
+  {
+    return philia_util::decode_file_uri_str(no_nul, windows_style);
+  }
+
+  no_nul.to_string()
+}
+
+/// Strip `unix://` or `file://` URI scheme from an IPC target string, properly decoding
+/// percent-encoded UTF-8 sequences, RFC 8089 `file:///C:/...` and `unix:///C:/...` drive-letter
+/// paths, UNC paths (`file://server/share/...`), and drive-less POSIX paths (`file:///tmp/...`).
+pub fn strip_ipc_uri_prefix(raw: &str) -> PathBuf {
+  PathBuf::from(decode_ipc_uri_str(raw, cfg!(windows)))
 }
 
 /// Lexically normalize `.` and `..` components without requiring filesystem existence,

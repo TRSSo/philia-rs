@@ -527,3 +527,141 @@ fn existing_public_items_work_unchanged() {
   assert_eq!(id1.len(), 26);
   assert_ne!(id1, id2);
 }
+
+#[test]
+fn percent_decode_utf8_and_cross_platform_file_uri_decoding() {
+  use philia_util::{decode_file_uri_str, has_windows_drive_prefix, percent_decode_utf8};
+
+  // UTF-8 percent-decoding: ASCII, multi-byte UTF-8, mixed raw UTF-8, and single-pass `%25`
+  assert_eq!(
+    percent_decode_utf8("/tmp/philia%20test.sock"),
+    "/tmp/philia test.sock"
+  );
+  assert_eq!(
+    percent_decode_utf8("/tmp/%E4%B8%AD%e6%96%87%20目录/%F0%9F%9A%80.sock"),
+    "/tmp/中文 目录/🚀.sock"
+  );
+  assert_eq!(
+    percent_decode_utf8("/tmp/philia%2520literal.sock"),
+    "/tmp/philia%20literal.sock"
+  );
+
+  // Malformed `%` sequences (trailing `%`, truncated `%2`, non-hex `%ZZ` / `%2G` / `%_`)
+  // and invalid UTF-8 byte runs (`%FF`, truncated `%E4%B8`) preserve literal `%` safely
+  assert_eq!(
+    percent_decode_utf8("/tmp/100%_raw%2/a%ZZb%2Gc%20ok%"),
+    "/tmp/100%_raw%2/a%ZZb%2Gc ok%"
+  );
+  assert_eq!(
+    percent_decode_utf8("/tmp/%FF%20%E4%B8%20%E4%B8%AD.sock"),
+    "/tmp/%FF %E4%B8 中.sock"
+  );
+
+  // Drive-prefix helper
+  assert!(has_windows_drive_prefix("C:"));
+  assert!(has_windows_drive_prefix("C:/dir"));
+  assert!(has_windows_drive_prefix(r"d:\dir"));
+  assert!(!has_windows_drive_prefix("C:relative_without_sep"));
+  assert!(!has_windows_drive_prefix("/C:/dir"));
+
+  // Explicit Windows (`windows_style = true`) & POSIX (`windows_style = false`) URI decoding
+  for win in [false, true] {
+    assert_eq!(
+      decode_file_uri_str("file:///tmp/philia%20test.sock", win),
+      "/tmp/philia test.sock"
+    );
+    assert_eq!(
+      decode_file_uri_str("FILE://localhost/tmp/%E4%B8%AD%E6%96%87%20test.sock", win),
+      "/tmp/中文 test.sock"
+    );
+    assert_eq!(
+      decode_file_uri_str("file:///tmp/100%_raw%2/a%ZZb%20ok%.sock", win),
+      "/tmp/100%_raw%2/a%ZZb ok%.sock"
+    );
+    // Plain filesystem paths without `file://` are never percent-decoded
+    assert_eq!(
+      decode_file_uri_str("/tmp/literal%20file.sock", win),
+      "/tmp/literal%20file.sock"
+    );
+    assert_eq!(
+      decode_file_uri_str(r"C:\literal%20dir\a.sock", win),
+      r"C:\literal%20dir\a.sock"
+    );
+  }
+
+  // Windows drive URIs (`file:///C:/...`, `%3A`, `localhost`, 2-slash `file://C:/...`, bare `C:`)
+  assert_eq!(
+    decode_file_uri_str("file:///C:/my%20dir/a.sock", true),
+    r"C:\my dir\a.sock"
+  );
+  assert_eq!(
+    decode_file_uri_str("file:///C:/my%20dir/a.sock", false),
+    "C:/my dir/a.sock"
+  );
+  assert_eq!(
+    decode_file_uri_str("file:///c%3a/my%20dir/%E4%B8%AD%E6%96%87.sock", true),
+    r"c:\my dir\中文.sock"
+  );
+  assert_eq!(
+    decode_file_uri_str("file://localhost/D:/my%20dir/100%_raw/a.sock", true),
+    r"D:\my dir\100%_raw\a.sock"
+  );
+  assert_eq!(
+    decode_file_uri_str("file://C:/my%20dir/a.sock", true),
+    r"C:\my dir\a.sock"
+  );
+  assert_eq!(decode_file_uri_str("file:///C:", true), r"C:\");
+  assert_eq!(decode_file_uri_str("file:///C:", false), "C:/");
+
+  // UNC URIs (`file://server/share/...` and `file:////server/share/...`)
+  assert_eq!(
+    decode_file_uri_str("file://server/share/my%20dir/a.sock", true),
+    r"\\server\share\my dir\a.sock"
+  );
+  assert_eq!(
+    decode_file_uri_str("file://server/share/my%20dir/a.sock", false),
+    "//server/share/my dir/a.sock"
+  );
+  assert_eq!(
+    decode_file_uri_str(
+      "file:////server/share/my%20dir/%E4%B8%AD%E6%96%87.sock",
+      true
+    ),
+    r"\\server\share\my dir\中文.sock"
+  );
+  assert_eq!(
+    decode_file_uri_str(
+      "file:////server/share/my%20dir/%E4%B8%AD%E6%96%87.sock",
+      false
+    ),
+    "//server/share/my dir/中文.sock"
+  );
+
+  // Platform-independent `file_uri_to_path` assertions (valid on both Unix and Windows)
+  assert_eq!(
+    file_uri_to_path("file:///tmp/philia%20test.sock"),
+    Path::new("/tmp/philia test.sock")
+  );
+  assert_eq!(
+    file_uri_to_path("file://localhost/tmp/%E4%B8%AD%E6%96%87%20test.sock"),
+    Path::new("/tmp/中文 test.sock")
+  );
+  assert_eq!(
+    file_uri_to_path("file:///C:/my%20dir/a.sock"),
+    Path::new("C:/my dir/a.sock")
+  );
+  assert_eq!(
+    file_uri_to_path("file://server/share/my%20dir/a.sock")
+      .to_string_lossy()
+      .replace('\\', "/"),
+    "//server/share/my dir/a.sock"
+  );
+  assert_eq!(
+    file_uri_to_path("file:///tmp/100%_raw%2/philia%20test%.sock"),
+    Path::new("/tmp/100%_raw%2/philia test%.sock")
+  );
+  assert_eq!(
+    file_uri_to_path("/tmp/plain%20literal.sock"),
+    Path::new("/tmp/plain%20literal.sock")
+  );
+}

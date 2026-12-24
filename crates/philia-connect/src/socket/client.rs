@@ -173,7 +173,7 @@ async fn connect_raw(path: &str) -> Result<RawSocket> {
     #[cfg(target_os = "linux")]
     {
       let socket_path = crate::socket::address::resolve_unix_socket_path(path);
-      if path.starts_with("unix://") {
+      if crate::socket::address::has_unix_uri_scheme(path) {
         let stream = tokio::net::UnixStream::connect(&socket_path)
           .await
           .map_err(|e| {

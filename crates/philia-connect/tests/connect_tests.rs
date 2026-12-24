@@ -1365,3 +1365,104 @@ async fn test_filesystem_unix_socket_protects_regular_files_and_cleans_up_on_clo
     "SocketServer::close() should deterministically unlink filesystem UDS"
   );
 }
+
+#[test]
+fn test_ipc_uri_percent_decoding_drive_unc_and_malformed_sequences() {
+  use philia_connect::socket::{
+    decode_ipc_uri_str, format_windows_named_pipe, has_unix_uri_scheme, strip_ipc_uri_prefix,
+  };
+  use std::path::Path;
+
+  assert!(has_unix_uri_scheme("unix:///tmp/a.sock"));
+  assert!(has_unix_uri_scheme("UNIX:///tmp/a.sock"));
+  assert!(has_unix_uri_scheme("\0unix:///tmp/a.sock"));
+  assert!(!has_unix_uri_scheme("file:///tmp/a.sock"));
+
+  // Drive-less POSIX `file://` and `unix://` URIs
+  assert_eq!(
+    strip_ipc_uri_prefix("file:///tmp/philia%20test.sock"),
+    Path::new("/tmp/philia test.sock")
+  );
+  assert_eq!(
+    strip_ipc_uri_prefix("file://localhost/tmp/philia%20%E6%B5%8B%E8%AF%95.sock"),
+    Path::new("/tmp/philia 测试.sock")
+  );
+  assert_eq!(
+    strip_ipc_uri_prefix("unix:///tmp/philia%20test.sock"),
+    Path::new("/tmp/philia test.sock")
+  );
+  assert_eq!(
+    strip_ipc_uri_prefix("\0file:///tmp/philia%20test.sock"),
+    Path::new("/tmp/philia test.sock")
+  );
+
+  // Relative `unix://` paths stay relative (never misclassified as UNC authority)
+  assert_eq!(
+    strip_ipc_uri_prefix("unix://run/my%20dir/a.sock"),
+    Path::new("run/my dir/a.sock")
+  );
+
+  // Windows drive paths (`file:///C:/...` and `unix:///C:/...`)
+  assert_eq!(
+    strip_ipc_uri_prefix("file:///C:/my%20dir/a.sock"),
+    Path::new("C:/my dir/a.sock")
+  );
+  assert_eq!(
+    strip_ipc_uri_prefix("unix:///C:/my%20dir/a.sock"),
+    Path::new("C:/my dir/a.sock")
+  );
+  assert_eq!(
+    decode_ipc_uri_str("file:///C:/my%20dir/%E4%B8%AD%E6%96%87.sock", true),
+    r"C:\my dir\中文.sock"
+  );
+  assert_eq!(
+    decode_ipc_uri_str("unix:///c%3A/my%20dir/a.sock", true),
+    r"c:\my dir\a.sock"
+  );
+  assert_eq!(
+    format_windows_named_pipe(
+      &strip_ipc_uri_prefix("file:///C:/my%20dir/a.sock").to_string_lossy()
+    ),
+    r"\\?\pipe\C:\my dir\a.sock"
+  );
+
+  // UNC paths (`file://server/share/...`, `file:////server/share/...`, `unix:////server/share/...`)
+  assert_eq!(
+    strip_ipc_uri_prefix("file://server/share/my%20dir/a.sock")
+      .to_string_lossy()
+      .replace('\\', "/"),
+    "//server/share/my dir/a.sock"
+  );
+  assert_eq!(
+    decode_ipc_uri_str("file://server/share/my%20dir/a.sock", true),
+    r"\\server\share\my dir\a.sock"
+  );
+  assert_eq!(
+    decode_ipc_uri_str("file:////server/share/my%20dir/a.sock", true),
+    r"\\server\share\my dir\a.sock"
+  );
+  assert_eq!(
+    decode_ipc_uri_str("unix:////server/share/my%20dir/a.sock", true),
+    r"\\server\share\my dir\a.sock"
+  );
+  assert_eq!(
+    format_windows_named_pipe(
+      &strip_ipc_uri_prefix("file://server/share/my%20dir/a.sock").to_string_lossy()
+    ),
+    r"\\?\pipe\server\share\my dir\a.sock"
+  );
+
+  // Malformed `%` sequences preserve literal `%` safely, and non-URI paths stay untouched
+  assert_eq!(
+    strip_ipc_uri_prefix("file:///tmp/100%_raw%2/a%ZZb%20ok%.sock"),
+    Path::new("/tmp/100%_raw%2/a%ZZb ok%.sock")
+  );
+  assert_eq!(
+    strip_ipc_uri_prefix("unix:///tmp/%FF%20100%.sock"),
+    Path::new("/tmp/%FF 100%.sock")
+  );
+  assert_eq!(
+    strip_ipc_uri_prefix("/tmp/literal%20path.sock"),
+    Path::new("/tmp/literal%20path.sock")
+  );
+}
