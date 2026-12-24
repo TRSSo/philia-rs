@@ -1029,6 +1029,129 @@ impl PhiliaApi for OneBotImplApi {
   }
 
   async fn call_raw(&self, method: &str, params: Value) -> Result<Value> {
-    self.transport.call_action(method, params).await
+    match method {
+      "_sendFile" => {
+        let scene = params
+          .get("scene")
+          .and_then(Value::as_str)
+          .unwrap_or("group");
+        let id = params.get("id").and_then(value_as_i64).unwrap_or(0);
+        let file_val = params
+          .get("data")
+          .cloned()
+          .ok_or_else(|| PhiliaError::msg("missing data for _sendFile"))?;
+        let data: FileSegment = serde_json::from_value(file_val)
+          .map_err(|e| PhiliaError::msg(format!("invalid file segment: {e}")))?;
+        let file = match data.data {
+          FileDataKind::Id => data.id.unwrap_or_default(),
+          FileDataKind::Path => data.path.unwrap_or_default(),
+          FileDataKind::Binary => {
+            let b64 = data.binary.unwrap_or_default();
+            let prefixed = if b64.starts_with("base64://") {
+              b64
+            } else {
+              format!("base64://{b64}")
+            };
+            self.upload_cache_file(&prefixed).await?
+          }
+          FileDataKind::Url => {
+            let url = data.url.unwrap_or_default();
+            self.upload_cache_file(&url).await?
+          }
+        };
+        if scene == "user" {
+          self
+            .transport
+            .call_action(
+              "upload_private_file",
+              json!({ "user_id": id, "file": file, "name": data.name }),
+            )
+            .await
+        } else {
+          let mut payload = json!({ "group_id": id, "file": file, "name": data.name });
+          if let Some(folder) = params.get("folder").and_then(Value::as_str) {
+            payload["folder"] = json!(folder);
+          }
+          self
+            .transport
+            .call_action("upload_group_file", payload)
+            .await
+        }
+      }
+      "getForwardMsg" => {
+        let id = params.get("id").and_then(value_as_i64).unwrap_or(0);
+        let res = self
+          .transport
+          .call_action("get_forward_msg", json!({ "message_id": id }))
+          .await?;
+        let arr = res
+          .get("message")
+          .or_else(|| res.get("messages"))
+          .and_then(Value::as_array)
+          .cloned()
+          .unwrap_or_default();
+        let mut out = Vec::with_capacity(arr.len());
+        for mut item in arr {
+          if item.get("post_type").is_none()
+            && let Some(obj) = item.as_object_mut()
+          {
+            obj.insert("post_type".into(), Value::String("message".into()));
+          }
+          if let Some(ev) = ob11_to_philia_event(self, &item).await? {
+            out.push(ev);
+          }
+        }
+        serde_json::to_value(out).map_err(|e| PhiliaError::msg(e.to_string()))
+      }
+      "sendPoke" => {
+        let scene = params
+          .get("scene")
+          .and_then(Value::as_str)
+          .unwrap_or("user");
+        let id = params.get("id").and_then(value_as_i64).unwrap_or(0);
+        let tid = params.get("tid").and_then(value_as_i64).unwrap_or(id);
+        if scene == "user" {
+          self
+            .transport
+            .call_action("friend_poke", json!({ "user_id": tid }))
+            .await
+        } else {
+          self
+            .transport
+            .call_action("group_poke", json!({ "group_id": id, "user_id": tid }))
+            .await
+        }
+      }
+      "sendUserLike" => {
+        let user_id = params.get("id").and_then(value_as_i64).unwrap_or(0);
+        let times = params
+          .get("times")
+          .or_else(|| params.get("count"))
+          .and_then(value_as_i64)
+          .unwrap_or(1);
+        self
+          .transport
+          .call_action("send_like", json!({ "user_id": user_id, "times": times }))
+          .await
+      }
+      "setReaction" | "delReaction" => {
+        let set = method == "setReaction";
+        let message_id = params.get("id").and_then(value_as_i64).unwrap_or(0);
+        let emoji_id = params
+          .get("eid")
+          .or_else(|| params.get("reaction"))
+          .or_else(|| params.get("face_id"))
+          .and_then(value_as_string)
+          .unwrap_or_default();
+        self
+          .transport
+          .call_action(
+            "set_msg_emoji_like",
+            json!({ "message_id": message_id, "emoji_id": emoji_id, "set": set }),
+          )
+          .await
+      }
+      _ => self.transport.call_action(method, params).await,
+    }
   }
 }

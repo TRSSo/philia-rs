@@ -41,6 +41,7 @@ pub struct RpcSession {
   open: AtomicBool,
   stopped: AtomicBool,
   tx: Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
+  heartbeat_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl RpcSession {
@@ -68,7 +69,39 @@ impl RpcSession {
       open: AtomicBool::new(true),
       stopped: AtomicBool::new(false),
       tx: Mutex::new(Some(tx)),
+      heartbeat_task: Mutex::new(None),
     })
+  }
+
+  /// Spawn periodic `"heartbeat"` RPC keepalive matching TypeScript `timeout.idle` behavior.
+  /// If a heartbeat fails while the session is still open, the session is closed.
+  pub fn start_heartbeat(self: &Arc<Self>) {
+    let interval = self.timeout.idle;
+    if interval.is_zero() {
+      return;
+    }
+    let weak = Arc::downgrade(self);
+    let task = tokio::spawn(async move {
+      loop {
+        tokio::time::sleep(interval).await;
+        let Some(session) = weak.upgrade() else {
+          break;
+        };
+        if !session.is_open() {
+          break;
+        }
+        if let Err(err) = session.request("heartbeat", Value::Null).await {
+          debug!(%err, "RPC idle heartbeat failed, closing session");
+          session.close();
+          break;
+        }
+      }
+    });
+    if let Ok(mut guard) = self.heartbeat_task.lock()
+      && let Some(prev) = guard.replace(task)
+    {
+      prev.abort();
+    }
   }
 
   pub fn local_meta(&self) -> &MetaInfo {
@@ -270,7 +303,7 @@ impl RpcSession {
       };
       if call.attempt != attempt {
         return;
-      }
+      };
       if call.retry >= self.timeout.retry {
         let mut removed = state.pending.remove(id).unwrap();
         if let Some(timer) = removed.timer.take() {
@@ -337,6 +370,11 @@ impl RpcSession {
   pub fn close(&self) {
     self.stopped.store(true, Ordering::SeqCst);
     self.open.store(false, Ordering::SeqCst);
+    if let Ok(mut hb) = self.heartbeat_task.lock()
+      && let Some(task) = hb.take()
+    {
+      task.abort();
+    }
     if let Ok(mut tx) = self.tx.lock() {
       tx.take();
     }

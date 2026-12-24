@@ -16,7 +16,8 @@ use crate::client::RpcSession;
 use crate::encoder::Encoder;
 use crate::handle::HandleMap;
 use crate::protocol::{
-  ConnectOptions, MetaInfo, check_meta_version, disconnected_error, timeout_error,
+  ConnectOptions, LifecycleCallback, MetaInfo, check_meta_version, disconnected_error,
+  timeout_error,
 };
 use crate::socket::address::parse_tcp_address;
 use crate::socket::framing::{FrameDecoder, write_framed};
@@ -84,6 +85,7 @@ where
   R: AsyncRead + Unpin + Send + 'static,
   W: AsyncWrite + Unpin + Send + 'static,
 {
+  session.start_heartbeat();
   tokio::spawn(async move {
     // Drain any trailing RPC frames that arrived in the same read as handshake metadata.
     while let Some(frame_bytes) = decoder.next_frame() {
@@ -149,6 +151,8 @@ enum RawSocket {
   Tcp(TcpStream),
   #[cfg(unix)]
   Unix(tokio::net::UnixStream),
+  #[cfg(windows)]
+  NamedPipe(tokio::net::windows::named_pipe::NamedPipeClient),
 }
 
 async fn connect_raw(path: &str) -> Result<RawSocket> {
@@ -166,7 +170,55 @@ async fn connect_raw(path: &str) -> Result<RawSocket> {
     let _ = stream.set_nodelay(true);
     Ok(RawSocket::Tcp(stream))
   } else {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    {
+      let socket_path = crate::socket::address::resolve_unix_socket_path(path);
+      if path.starts_with("unix://") {
+        let stream = tokio::net::UnixStream::connect(&socket_path)
+          .await
+          .map_err(|e| {
+            PhiliaError::new(
+              "ConnectError",
+              format!("Unix connect {} failed: {e}", socket_path.display()),
+            )
+          })?;
+        return Ok(RawSocket::Unix(stream));
+      }
+      let abstract_addr = crate::socket::address::make_linux_abstract_addr(&socket_path)?;
+      match std::os::unix::net::UnixStream::connect_addr(&abstract_addr) {
+        Ok(std_stream) => {
+          std_stream.set_nonblocking(true).map_err(|e| {
+            PhiliaError::new(
+              "ConnectError",
+              format!("Unix set_nonblocking {} failed: {e}", socket_path.display()),
+            )
+          })?;
+          let stream = tokio::net::UnixStream::from_std(std_stream).map_err(|e| {
+            PhiliaError::new(
+              "ConnectError",
+              format!("Unix from_std {} failed: {e}", socket_path.display()),
+            )
+          })?;
+          Ok(RawSocket::Unix(stream))
+        }
+        Err(abstract_err) => {
+          if !path.starts_with('\0')
+            && socket_path.exists()
+            && let Ok(stream) = tokio::net::UnixStream::connect(&socket_path).await
+          {
+            return Ok(RawSocket::Unix(stream));
+          }
+          Err(PhiliaError::new(
+            "ConnectError",
+            format!(
+              "Linux abstract Unix connect \\0{} failed: {abstract_err}",
+              socket_path.display()
+            ),
+          ))
+        }
+      }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
       let socket_path = crate::socket::address::resolve_unix_socket_path(path);
       let stream = tokio::net::UnixStream::connect(&socket_path)
@@ -179,17 +231,39 @@ async fn connect_raw(path: &str) -> Result<RawSocket> {
         })?;
       Ok(RawSocket::Unix(stream))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+      use tokio::net::windows::named_pipe::ClientOptions;
+      let pipe_path = crate::socket::address::resolve_windows_pipe_path(path);
+      let mut attempts = 0usize;
+      loop {
+        match ClientOptions::new().open(&pipe_path) {
+          Ok(client) => return Ok(RawSocket::NamedPipe(client)),
+          Err(err) if err.raw_os_error() == Some(231) && attempts < 10 => {
+            attempts += 1;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+          }
+          Err(err) => {
+            return Err(PhiliaError::new(
+              "ConnectError",
+              format!("Named pipe connect {pipe_path} failed: {err}"),
+            ));
+          }
+        }
+      }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
       Err(PhiliaError::new(
         "ConnectError",
-        "Unix domain sockets are not supported on this platform",
+        "Local IPC sockets are not supported on this platform",
       ))
     }
   }
 }
 
-/// Socket RPC client supporting TCP IPv4/IPv6 and Unix Domain Sockets.
+/// Socket RPC client supporting TCP IPv4/IPv6, Unix Domain Sockets (abstract on Linux),
+/// and Windows Named Pipes.
 pub struct SocketClient {
   handle: Arc<HandleMap>,
   opts: ConnectOptions,
@@ -200,10 +274,14 @@ pub struct SocketClient {
   connecting: AtomicBool,
   stopped: AtomicBool,
   close_notify: Arc<Notify>,
+  pending_close_cb: Arc<Mutex<Option<LifecycleCallback>>>,
 }
 
 impl SocketClient {
   pub fn new(handle: HandleMap, opts: ConnectOptions) -> Arc<Self> {
+    if opts.emit_async_ack {
+      handle.set_always_ack(true);
+    }
     Arc::new(Self {
       handle: Arc::new(handle),
       opts,
@@ -214,6 +292,7 @@ impl SocketClient {
       connecting: AtomicBool::new(false),
       stopped: AtomicBool::new(false),
       close_notify: Arc::new(Notify::new()),
+      pending_close_cb: Arc::new(Mutex::new(None)),
     })
   }
 
@@ -342,67 +421,85 @@ impl SocketClient {
     Ok(())
   }
 
+  async fn finish_connect<R, W>(
+    self: &Arc<Self>,
+    mut reader: R,
+    mut writer: W,
+    on_close: Option<Box<dyn FnOnce() + Send>>,
+  ) -> Result<()>
+  where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+  {
+    let mut decoder = FrameDecoder::new();
+    let (remote_meta, encoder) = perform_socket_handshake(
+      &mut reader,
+      &mut writer,
+      &mut decoder,
+      &self.opts.meta,
+      self.opts.timeout.send,
+    )
+    .await?;
+    let (tx, rx) = mpsc::unbounded_channel();
+    let session = RpcSession::new(
+      self.opts.meta.clone(),
+      Some(remote_meta),
+      encoder,
+      self.opts.timeout.clone(),
+      Arc::clone(&self.handle),
+      tx,
+    );
+    *self
+      .pending_close_cb
+      .lock()
+      .expect("pending_close_cb poisoned") = self.opts.on_closed.clone();
+    let pending_cb = Arc::clone(&self.pending_close_cb);
+    let merged_close: Option<Box<dyn FnOnce() + Send>> = Some(Box::new(move || {
+      if let Some(cb) = pending_cb.lock().expect("pending_close_cb poisoned").take() {
+        cb();
+      }
+      if let Some(cb) = on_close {
+        cb();
+      }
+    }));
+    let io_task = spawn_socket_io(
+      Arc::clone(&session),
+      reader,
+      writer,
+      decoder,
+      rx,
+      merged_close,
+    );
+    *self.session.lock().expect("session poisoned") = Some(session);
+    *self.io_task.lock().expect("io task poisoned") = Some(io_task);
+    if let Some(cb) = &self.opts.on_connected {
+      cb();
+    }
+    Ok(())
+  }
+
   async fn connect_once(
     self: &Arc<Self>,
     path: &str,
     on_close: Option<Box<dyn FnOnce() + Send>>,
   ) -> Result<()> {
     let raw = connect_raw(path).await?;
-    let timeout = self.opts.timeout.send;
-    let (remote_meta, encoder, io_task, session) = match raw {
+    match raw {
       RawSocket::Tcp(stream) => {
-        let (mut reader, mut writer) = stream.into_split();
-        let mut decoder = FrameDecoder::new();
-        let (remote_meta, encoder) = perform_socket_handshake(
-          &mut reader,
-          &mut writer,
-          &mut decoder,
-          &self.opts.meta,
-          timeout,
-        )
-        .await?;
-        let (tx, rx) = mpsc::unbounded_channel();
-        let session = RpcSession::new(
-          self.opts.meta.clone(),
-          Some(remote_meta.clone()),
-          encoder,
-          self.opts.timeout.clone(),
-          Arc::clone(&self.handle),
-          tx,
-        );
-        let io = spawn_socket_io(Arc::clone(&session), reader, writer, decoder, rx, on_close);
-        (remote_meta, encoder, io, session)
+        let (reader, writer) = stream.into_split();
+        self.finish_connect(reader, writer, on_close).await
       }
       #[cfg(unix)]
       RawSocket::Unix(stream) => {
-        let (mut reader, mut writer) = stream.into_split();
-        let mut decoder = FrameDecoder::new();
-        let (remote_meta, encoder) = perform_socket_handshake(
-          &mut reader,
-          &mut writer,
-          &mut decoder,
-          &self.opts.meta,
-          timeout,
-        )
-        .await?;
-        let (tx, rx) = mpsc::unbounded_channel();
-        let session = RpcSession::new(
-          self.opts.meta.clone(),
-          Some(remote_meta.clone()),
-          encoder,
-          self.opts.timeout.clone(),
-          Arc::clone(&self.handle),
-          tx,
-        );
-        let io = spawn_socket_io(Arc::clone(&session), reader, writer, decoder, rx, on_close);
-        (remote_meta, encoder, io, session)
+        let (reader, writer) = stream.into_split();
+        self.finish_connect(reader, writer, on_close).await
       }
-    };
-
-    let _ = (remote_meta, encoder);
-    *self.session.lock().expect("session poisoned") = Some(session);
-    *self.io_task.lock().expect("io task poisoned") = Some(io_task);
-    Ok(())
+      #[cfg(windows)]
+      RawSocket::NamedPipe(pipe) => {
+        let (reader, writer) = tokio::io::split(pipe);
+        self.finish_connect(reader, writer, on_close).await
+      }
+    }
   }
 
   pub async fn close(&self) {
@@ -427,6 +524,14 @@ impl SocketClient {
     if let Some(io) = io {
       io.abort();
       let _ = io.await;
+    }
+    let pending = self
+      .pending_close_cb
+      .lock()
+      .expect("pending_close_cb poisoned")
+      .take();
+    if let Some(cb) = pending {
+      cb();
     }
   }
 }

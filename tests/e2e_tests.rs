@@ -398,3 +398,227 @@ name: OneBotv11
 
   let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn onebot_v11_reverse_ws_impl_bridges_upstream_to_philia_rpc() {
+  let ob_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let ob_port = ob_probe.local_addr().unwrap().port();
+  drop(ob_probe);
+
+  let rpc_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let rpc_port = rpc_probe.local_addr().unwrap().port();
+  drop(rpc_probe);
+
+  let impl_cfg = ConfigBuilder::onebot_v11_impl(
+    "ReverseImpl",
+    OneBotv11ServerConfig {
+      server_type: OneBotv11ServerType::WsReverse,
+      path: ServerPath::Port(ob_port),
+    },
+    ConfigBuilder::philia_ws_server(rpc_port).unwrap(),
+  )
+  .unwrap();
+  let impl_proj = LiveOneBotv11ImplProject::new(impl_cfg);
+  impl_proj.start().await.unwrap();
+
+  // Connect mock OneBotv11 upstream (like NapCat ws-reverse client) with X-Self-Id header
+  let req = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+    format!("ws://127.0.0.1:{ob_port}"),
+  )
+  .unwrap();
+  let mut req = req;
+  req
+    .headers_mut()
+    .insert("X-Self-Id", "10086".parse().unwrap());
+  let (ob_ws, _) = connect_async(req).await.unwrap();
+  let (mut ob_sink, mut ob_source) = ob_ws.split();
+
+  let upstream_task = tokio::spawn(async move {
+    while let Some(Ok(WsMsg::Text(text))) = ob_source.next().await {
+      let frame: Value = serde_json::from_str(&text).unwrap();
+      let action = frame["action"].as_str().unwrap_or("");
+      let echo = frame.get("echo").cloned().unwrap_or(Value::Null);
+      let data = match action {
+        "get_login_info" => json!({ "user_id": 10086, "nickname": "RevBot" }),
+        "send_private_msg" | "send_msg" => json!({ "message_id": 321 }),
+        _ => json!({}),
+      };
+      let reply = json!({
+        "status": "ok",
+        "retcode": 0,
+        "data": data,
+        "echo": echo
+      });
+      let _ = ob_sink.send(WsMsg::Text(reply.to_string().into())).await;
+    }
+  });
+
+  // Give accept loop a moment to attach session
+  tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+  let cli_cfg = ConfigBuilder::philia_ws_client(&format!("ws://127.0.0.1:{rpc_port}")).unwrap();
+  let conn = PhiliaRpcClientConn::connect(&cli_cfg, HandleMap::new())
+    .await
+    .unwrap();
+  let info = conn.api.get_self_info(false).await.unwrap();
+  assert_eq!(info.id, "10086");
+  assert_eq!(info.name, "RevBot");
+
+  let sent = conn
+    .api
+    .send_msg(
+      "user",
+      "20001",
+      vec![MessageSegment::text("via-ws-reverse")],
+    )
+    .await
+    .unwrap();
+  assert_eq!(sent.id, "321");
+
+  conn.close().await;
+  impl_proj.stop().await.unwrap();
+  upstream_task.abort();
+}
+
+#[tokio::test]
+async fn tui_workflow_manages_rust_and_ts_plugins_end_to_end() {
+  use philia_rs::tui::{PhiliaTui, ScriptedTuiIo};
+
+  let ws_root = std::env::temp_dir().join(format!(
+    "philia-tui-e2e-{}",
+    &philia_rs::util::new_ulid()[14..]
+  ));
+  std::fs::create_dir_all(&ws_root).unwrap();
+
+  // 1. Place a TypeScript plugin in `plugin/ts-echo` and a pre-built Rust binary plugin in `plugins/rs-worker`
+  let ts_plugin_dir = ws_root.join("plugin/ts-echo");
+  std::fs::create_dir_all(ts_plugin_dir.join("lib")).unwrap();
+  std::fs::write(
+    ts_plugin_dir.join("package.json"),
+    r#"{"name":"ts-echo","description":"TS Echo App"}"#,
+  )
+  .unwrap();
+  std::fs::write(ts_plugin_dir.join("lib/app.js"), "export default {}\n").unwrap();
+
+  let rs_plugin_dir = ws_root.join("plugins/rs-worker");
+  std::fs::create_dir_all(rs_plugin_dir.join("target/debug")).unwrap();
+  std::fs::write(
+    rs_plugin_dir.join("Cargo.toml"),
+    r#"[package]
+name = "rs-worker"
+version = "0.1.0"
+edition = "2024"
+
+[package.metadata.philia]
+role = "app"
+description = "Rust Worker Binary Plugin"
+"#,
+  )
+  .unwrap();
+
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    let stub_bin = rs_plugin_dir.join("target/debug/rs-worker");
+    std::fs::write(
+      &stub_bin,
+      "#!/bin/sh\necho \"rs-worker booted with config=$1\"\ntrap 'exit 0' TERM INT\nwhile :; do sleep 1; done\n",
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&stub_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&stub_bin, perms).unwrap();
+  }
+
+  // Scripted TUI session against `PhiliaTui`:
+  // 1) "n" -> Scaffold new Rust plugin ("demo-scaffold", role "app", dir "plugin", desc, build=n, create_instance=n)
+  // 2) "c" -> Create project ("app", template #3 `[Rust] rs-worker` among [1: OneBotv11, 2: demo-scaffold, 3: rs-worker, 4: ts-echo],
+  //    instance "WorkerOne", transport "WebSocket", role "Client", url "ws://127.0.0.1:2536")
+  // 3) "1" -> Manage project #1 ("WorkerOne")
+  //    - "3" -> Configure / Edit config.yml -> "3" Edit full config.yml (consumes `with_edits`)
+  //    - (on unix) "1" -> Start background daemon -> "1" View recent logs -> "4" Stop project
+  //    - "6" -> Delete project ("y" confirm)
+  // 4) "q" -> Exit TUI
+  let edited_yaml = r#"id: WorkerOne
+name: WorkerOne
+plugin: rs-worker
+command:
+  prefix: "!"
+  split: " "
+philia:
+  name: Philia
+  type: WebSocket
+  role: Client
+  path:
+    - ws://127.0.0.1:2536
+"#
+  .to_string();
+
+  let mut inputs: Vec<String> = vec![
+    "n".into(),
+    "demo-scaffold".into(),
+    "app".into(),
+    "plugin".into(),
+    "Scaffolded from TUI".into(),
+    "n".into(),
+    "n".into(),
+    "c".into(),
+    "app".into(),
+    "3".into(),
+    "WorkerOne".into(),
+    "WebSocket".into(),
+    "Client".into(),
+    "ws://127.0.0.1:2536".into(),
+    "1".into(),
+    "3".into(),
+    "3".into(),
+  ];
+  #[cfg(unix)]
+  {
+    inputs.extend([
+      "1".into(), // Start (background daemon)
+      "1".into(), // View recent logs (from RUNNING menu!)
+      "4".into(), // Stop project (from RUNNING menu!)
+    ]);
+  }
+  inputs.extend([
+    "6".into(), // Delete project (from STOPPED menu)
+    "y".into(), // Confirm delete
+    "q".into(), // Exit TUI
+  ]);
+
+  let io = ScriptedTuiIo::new(inputs).with_edits([Some(edited_yaml)]);
+  let tui = PhiliaTui::new(&ws_root, &io);
+  tui.run().await.unwrap();
+
+  let transcript = io.output_text();
+  assert!(
+    transcript.contains("[Rust]") && transcript.contains("[TS]"),
+    "TUI should display both [Rust] and [TS] plugins uniformly:\n{transcript}"
+  );
+  assert!(
+    ws_root.join("plugin/demo-scaffold/Cargo.toml").is_file(),
+    "Scaffolded Rust plugin Cargo.toml should exist"
+  );
+  assert!(
+    transcript.contains("Saved "),
+    "Config edit should save validated config.yml:\n{transcript}"
+  );
+  #[cfg(unix)]
+  {
+    assert!(
+      transcript.contains("Started project 'WorkerOne'"),
+      "Project start should succeed:\n{transcript}"
+    );
+    assert!(
+      transcript.contains("Stopped project 'WorkerOne'"),
+      "Project stop should succeed:\n{transcript}"
+    );
+  }
+  assert!(
+    !ws_root.join("Project/App/WorkerOne").exists(),
+    "Deleted project directory should be removed"
+  );
+
+  let _ = std::fs::remove_dir_all(&ws_root);
+}

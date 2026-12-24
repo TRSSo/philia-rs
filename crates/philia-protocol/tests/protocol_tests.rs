@@ -1528,3 +1528,115 @@ async fn tty_api_upload_cache_file_supports_path_file_uri_and_raw_text() {
     b"inline-bytes"
   );
 }
+
+#[tokio::test]
+async fn cross_ts_rs_event_schema_and_polymorphic_api_compatibility() {
+  // 1. Fractional Unix timestamp (emitted by TS Philia TTY), reaction notice `data` field,
+  //    GroupMember fields embedded directly inside `event.user`, and numeric IDs.
+  let ts_event_json = json!({
+    "platform": "QQ",
+    "id": 987654,
+    "time": 1755404533.604,
+    "type": "notice",
+    "scene": "group_message_reaction_add",
+    "user": {
+      "id": 20002,
+      "name": "Alice",
+      "card": "AliceGroupCard",
+      "role": "admin",
+      "title": "CoreMaintainer",
+      "mute_time": 1755409999.2
+    },
+    "group": {
+      "id": 50005,
+      "name": "PhiliaDev"
+    },
+    "data": {
+      "id": "128077",
+      "count": 2,
+      "type": "emoji"
+    }
+  });
+
+  let ev: PhiliaEvent = serde_json::from_value(ts_event_json).expect("parse TS PhiliaEvent");
+  assert_eq!(ev.id, "987654");
+  assert_eq!(ev.time, 1755404533);
+  assert_eq!(ev.user.id, "20002");
+  assert_eq!(ev.group.as_ref().unwrap().id, "50005");
+
+  // `data` deserialized into `ev.reaction`
+  let reaction = ev.reaction.as_ref().expect("reaction parsed from `data`");
+  assert_eq!(reaction.id, "128077");
+  assert_eq!(reaction.reaction_type, "emoji");
+
+  // `member` synthesized from TS `event.user` GroupMember fields
+  let member = ev
+    .member
+    .as_ref()
+    .expect("member synthesized from event.user");
+  assert_eq!(member.card, "AliceGroupCard");
+  assert_eq!(member.role, Some(MemberRole::Admin));
+  assert_eq!(member.title.as_deref(), Some("CoreMaintainer"));
+  assert_eq!(member.mute_time, Some(1755409999));
+
+  // Re-serializing emits wire key `data` (not `reaction`) and syncs `member` fields onto `user`
+  let reserialized = serde_json::to_value(&ev).unwrap();
+  assert_eq!(reserialized["data"]["id"], "128077");
+  assert!(reserialized.get("reaction").is_none());
+  assert_eq!(reserialized["user"]["card"], "AliceGroupCard");
+  assert_eq!(reserialized["user"]["role"], "admin");
+
+  // Legacy RS `reaction` wire key alias still deserializes cleanly
+  let legacy_rs_reaction: PhiliaEvent = serde_json::from_value(json!({
+    "platform": "TTY",
+    "id": "ev-legacy",
+    "time": "1755404533",
+    "type": "notice",
+    "scene": "user_message_reaction_add",
+    "user": { "name": "PartialUserWithoutId" },
+    "reaction": { "id": "66" }
+  }))
+  .expect("legacy reaction alias + partial user");
+  assert_eq!(legacy_rs_reaction.user.id, "");
+  assert_eq!(legacy_rs_reaction.user.name, "PartialUserWithoutId");
+  assert_eq!(legacy_rs_reaction.reaction.unwrap().id, "66");
+
+  // 2. Polymorphic Message.Message in `sendMsg` and `ForwardNode`
+  let api = FullMockApi;
+  // String data
+  let r_str = dispatch_api_call(
+    &api,
+    "sendMsg",
+    json!({ "scene": "group", "id": "g1", "data": "plain string message" }),
+  )
+  .await
+  .unwrap();
+  assert_eq!(r_str["id"], "m100");
+
+  // Single segment object data
+  let r_obj = dispatch_api_call(
+    &api,
+    "sendMsg",
+    json!({ "scene": "group", "id": "g1", "data": { "type": "text", "data": "single seg" } }),
+  )
+  .await
+  .unwrap();
+  assert_eq!(r_obj["id"], "m100");
+
+  // ForwardNode with string message, mixed array message, omitted user.id, and float time
+  let r_multi = dispatch_api_call(
+    &api,
+    "sendMultiMsg",
+    json!({
+      "scene": "user",
+      "id": "u1",
+      "data": [
+        { "user": { "name": "SenderOnlyName" }, "time": 1755400000.5, "message": "hello forward" },
+        { "message": ["prefix ", { "type": "mention", "data": "2002" }] }
+      ]
+    }),
+  )
+  .await
+  .unwrap();
+  assert_eq!(r_multi.as_array().unwrap().len(), 2);
+}

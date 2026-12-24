@@ -18,7 +18,8 @@ use crate::client::RpcSession;
 use crate::encoder::Encoder;
 use crate::handle::HandleMap;
 use crate::protocol::{
-  ConnectOptions, MetaInfo, check_meta_version, disconnected_error, timeout_error,
+  ConnectOptions, LifecycleCallback, MetaInfo, check_meta_version, disconnected_error,
+  timeout_error,
 };
 
 pub(crate) async fn perform_ws_handshake<S>(
@@ -89,6 +90,7 @@ pub(crate) fn spawn_ws_io<S>(
 where
   S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+  session.start_heartbeat();
   tokio::spawn(async move {
     for frame_bytes in buffered {
       if let Err(err) = session.on_raw_bytes(&frame_bytes) {
@@ -158,10 +160,14 @@ pub struct WsClient {
   connecting: AtomicBool,
   stopped: AtomicBool,
   close_notify: Arc<Notify>,
+  pending_close_cb: Arc<Mutex<Option<LifecycleCallback>>>,
 }
 
 impl WsClient {
   pub fn new(handle: HandleMap, opts: ConnectOptions) -> Arc<Self> {
+    if opts.emit_async_ack {
+      handle.set_always_ack(true);
+    }
     Arc::new(Self {
       handle: Arc::new(handle),
       opts,
@@ -172,6 +178,7 @@ impl WsClient {
       connecting: AtomicBool::new(false),
       stopped: AtomicBool::new(false),
       close_notify: Arc::new(Notify::new()),
+      pending_close_cb: Arc::new(Mutex::new(None)),
     })
   }
 
@@ -313,9 +320,25 @@ impl WsClient {
       Arc::clone(&self.handle),
       tx,
     );
-    let io = spawn_ws_io(Arc::clone(&session), ws, buffered, rx, on_close);
+    *self
+      .pending_close_cb
+      .lock()
+      .expect("pending_close_cb poisoned") = self.opts.on_closed.clone();
+    let pending_cb = Arc::clone(&self.pending_close_cb);
+    let merged_close: Option<Box<dyn FnOnce() + Send>> = Some(Box::new(move || {
+      if let Some(cb) = pending_cb.lock().expect("pending_close_cb poisoned").take() {
+        cb();
+      }
+      if let Some(cb) = on_close {
+        cb();
+      }
+    }));
+    let io = spawn_ws_io(Arc::clone(&session), ws, buffered, rx, merged_close);
     *self.session.lock().expect("session poisoned") = Some(session);
     *self.io_task.lock().expect("io task poisoned") = Some(io);
+    if let Some(cb) = &self.opts.on_connected {
+      cb();
+    }
     Ok(())
   }
 
@@ -341,6 +364,14 @@ impl WsClient {
     if let Some(io) = io {
       io.abort();
       let _ = io.await;
+    }
+    let pending = self
+      .pending_close_cb
+      .lock()
+      .expect("pending_close_cb poisoned")
+      .take();
+    if let Some(cb) = pending {
+      cb();
     }
   }
 }

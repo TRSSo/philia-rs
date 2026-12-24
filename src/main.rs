@@ -1,20 +1,22 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use philia_rs::project::{
-  LiveMilkyImplProject, LiveOneBotv11AppProject, LiveOneBotv11ImplProject, ManagedProject,
-  ManagerConfig, MilkyImplConfig, OneBotv11AppConfig, OneBotv11ImplConfig, PhiliaRpcConfig,
-  ProjectKind, ProjectManager, scan_projects,
+  ProjectKind, ScaffoldRustPluginOptions, build_plugin, discover_workspace_plugins,
+  find_workspace_plugin, remove_workspace_plugin, scaffold_rust_plugin, scan_projects,
 };
 use philia_rs::protocol::TtyImpl;
+use philia_rs::runner::{
+  load_project_from_config, resolve_config_path_arg, spawn_background_project,
+  stop_background_project, validate_project_config_file,
+};
+use philia_rs::tui::{PhiliaTui, StdioTuiIo};
 use philia_rs::util::{PhiliaError, Result};
-use serde_json::Value;
 
 #[derive(Debug, Parser)]
 #[command(
-  name = "philia",
+  name = "philia-rs",
   version,
   about = "Philia universal chat application interface standard and Rust runtime"
 )]
@@ -25,7 +27,13 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-  /// Start a Philia implementation or application project from its directory
+  /// Launch the interactive TUI project and plugin manager
+  Tui {
+    /// Workspace root containing Project/, plugin/, or plugins/
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+  },
+  /// Start a Philia implementation or application project in the foreground
   Run {
     /// Path to the project directory containing config.yml (defaults to current directory)
     #[arg(default_value = ".")]
@@ -33,6 +41,24 @@ enum Commands {
     /// Validate configuration, start, and immediately stop cleanly
     #[arg(long)]
     dry_run: bool,
+    /// Optional workspace root for resolving plugin/ and plugins/
+    #[arg(long)]
+    root: Option<PathBuf>,
+  },
+  /// Start a Philia project as a background daemon managed via <dir>/Manager RPC
+  Start {
+    /// Path to the project directory containing config.yml
+    #[arg(default_value = ".")]
+    dir: PathBuf,
+    /// Optional workspace root for resolving plugin/ and plugins/
+    #[arg(long)]
+    root: Option<PathBuf>,
+  },
+  /// Stop a running background Philia project via <dir>/Manager RPC
+  Stop {
+    /// Path to the project directory
+    #[arg(default_value = ".")]
+    dir: PathBuf,
   },
   /// Start the interactive or one-shot TTY protocol implementation
   Tty {
@@ -43,107 +69,73 @@ enum Commands {
     #[arg(long)]
     once: Option<String>,
   },
-  /// List discovered Impl and App projects under a workspace root
+  /// List discovered Impl/App projects and workspace Rust/TS plugins
   List {
-    /// Workspace root containing Project/Impl and Project/App (or Impl and App)
+    /// Workspace root containing Project/Impl, Project/App, plugin/, or plugins/
     #[arg(default_value = ".")]
     root: PathBuf,
   },
   /// Validate a project config.yml file
   Check {
-    /// Path to config.yml
+    /// Path to config.yml (or project directory)
     file: PathBuf,
     /// Optional explicit project kind ("impl" or "app")
     #[arg(long)]
     kind: Option<String>,
+    /// Optional workspace root for resolving plugin/ and plugins/
+    #[arg(long)]
+    root: Option<PathBuf>,
+  },
+  /// Discover, scaffold, build, or remove workspace plugins in plugin/ and plugins/
+  Plugin {
+    #[command(subcommand)]
+    action: PluginCommands,
   },
 }
 
-fn infer_kind(config_path: &Path, explicit: Option<&str>) -> Option<ProjectKind> {
-  if let Some(k) = explicit {
-    return match k.to_ascii_lowercase().as_str() {
-      "impl" => Some(ProjectKind::Impl),
-      "app" => Some(ProjectKind::App),
-      _ => None,
-    };
-  }
-  let parent = config_path.parent()?;
-  let grandparent = parent.parent()?;
-  match grandparent
-    .file_name()?
-    .to_str()?
-    .to_ascii_lowercase()
-    .as_str()
-  {
-    "impl" => Some(ProjectKind::Impl),
-    "app" => Some(ProjectKind::App),
-    _ => None,
-  }
-}
-
-fn load_managed_project(
-  config_path: &Path,
-  explicit_kind: Option<&str>,
-) -> Result<(Arc<dyn ManagedProject>, ManagerConfig)> {
-  let content = std::fs::read_to_string(config_path)
-    .map_err(|e| PhiliaError::msg(format!("failed to read {}: {e}", config_path.display())))?;
-  let raw: Value = serde_yaml_ng::from_str(&content)
-    .map_err(|e| PhiliaError::msg(format!("invalid YAML in {}: {e}", config_path.display())))?;
-  let name = raw
-    .get("name")
-    .and_then(Value::as_str)
-    .ok_or_else(|| PhiliaError::msg("missing 'name' in config.yml"))?;
-  let kind = infer_kind(config_path, explicit_kind);
-
-  match (name, kind) {
-    ("Milky", _) => {
-      let cfg: MilkyImplConfig = serde_yaml_ng::from_str(&content)
-        .map_err(|e| PhiliaError::msg(format!("invalid Milky config: {e}")))?;
-      cfg.verify()?;
-      let mgr = cfg.manager.clone().unwrap_or_default();
-      Ok((Arc::new(LiveMilkyImplProject::new(cfg)), mgr))
-    }
-    ("OneBotv11", Some(ProjectKind::App)) => {
-      let cfg: OneBotv11AppConfig = serde_yaml_ng::from_str(&content)
-        .map_err(|e| PhiliaError::msg(format!("invalid OneBotv11 App config: {e}")))?;
-      cfg.verify()?;
-      let mgr = cfg.manager.clone().unwrap_or_default();
-      Ok((Arc::new(LiveOneBotv11AppProject::new(cfg)), mgr))
-    }
-    ("OneBotv11", _) => {
-      let cfg: OneBotv11ImplConfig = serde_yaml_ng::from_str(&content)
-        .map_err(|e| PhiliaError::msg(format!("invalid OneBotv11 Impl config: {e}")))?;
-      cfg.verify()?;
-      let mgr = cfg.manager.clone().unwrap_or_default();
-      Ok((Arc::new(LiveOneBotv11ImplProject::new(cfg)), mgr))
-    }
-    _ => Err(PhiliaError::msg(format!(
-      "unsupported project name: {name}"
-    ))),
-  }
-}
-
-fn validate_config_file(config_path: &Path, explicit_kind: Option<&str>) -> Result<String> {
-  let content = std::fs::read_to_string(config_path)
-    .map_err(|e| PhiliaError::msg(format!("failed to read {}: {e}", config_path.display())))?;
-  let raw: Value = serde_yaml_ng::from_str(&content)
-    .map_err(|e| PhiliaError::msg(format!("invalid YAML: {e}")))?;
-  let name = raw
-    .get("name")
-    .and_then(Value::as_str)
-    .ok_or_else(|| PhiliaError::msg("missing 'name' in config.yml"))?;
-
-  if name == "Philia" {
-    let cfg: PhiliaRpcConfig = serde_yaml_ng::from_str(&content)
-      .map_err(|e| PhiliaError::msg(format!("invalid Philia RPC config: {e}")))?;
-    cfg.verify()?;
-    return Ok("Philia".to_string());
-  }
-
-  let (proj, mgr) = load_managed_project(config_path, explicit_kind)?;
-  mgr.verify()?;
-  proj.verify_config()?;
-  Ok(proj.name().to_string())
+#[derive(Debug, Subcommand)]
+enum PluginCommands {
+  /// List all discovered Rust and TypeScript plugins under plugin/ and plugins/
+  List {
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+  },
+  /// Scaffold a new Rust binary plugin project under plugin/ (or plugins/)
+  New {
+    /// Plugin crate and directory name
+    name: String,
+    /// Plugin role ("app" or "impl")
+    #[arg(long, default_value = "app")]
+    role: String,
+    /// Place under plugins/<name> instead of plugin/<name>
+    #[arg(long)]
+    plugins_dir: bool,
+    /// Custom plugin description
+    #[arg(long)]
+    description: Option<String>,
+    /// Workspace root directory
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+  },
+  /// Build a discovered Rust or TypeScript workspace plugin
+  Build {
+    /// Plugin name (or "all" to build all discovered plugins)
+    name: String,
+    /// Build in debug mode instead of release mode (Rust plugins)
+    #[arg(long)]
+    debug: bool,
+    /// Workspace root directory
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+  },
+  /// Remove a discovered workspace plugin directory
+  Remove {
+    /// Plugin directory or package name
+    name: String,
+    /// Workspace root directory
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+  },
 }
 
 async fn run_cli(cli: Cli) -> Result<()> {
@@ -155,18 +147,26 @@ async fn run_cli(cli: Cli) -> Result<()> {
       println!();
       Ok(())
     }
-    Some(Commands::Check { file, kind }) => {
-      let name = validate_config_file(&file, kind.as_deref())?;
-      println!("OK: {name} ({})", file.display());
+    Some(Commands::Tui { root }) => {
+      let io = StdioTuiIo;
+      let tui = PhiliaTui::new(root, &io);
+      tui.run().await
+    }
+    Some(Commands::Check { file, kind, root }) => {
+      let cfg_path = resolve_config_path_arg(&file);
+      let name = validate_project_config_file(&cfg_path, kind.as_deref(), root.as_deref())?;
+      println!("OK: {name} ({})", cfg_path.display());
       Ok(())
     }
     Some(Commands::List { root }) => {
       let project_root = if root.join("Project").is_dir() {
         root.join("Project")
       } else {
-        root
+        root.clone()
       };
       let items = scan_projects(&project_root);
+      let plugins = discover_workspace_plugins(&root);
+
       if items.is_empty() {
         println!("No projects found in {}", project_root.display());
       } else {
@@ -181,6 +181,22 @@ async fn run_cli(cli: Cli) -> Result<()> {
             kind_str,
             item.name,
             item.path.display()
+          );
+        }
+      }
+
+      if !plugins.is_empty() {
+        println!("Plugins:");
+        for (idx, pl) in plugins.iter().enumerate() {
+          println!(
+            "  p{}. [{}] {} v{} ({}, {}, {})",
+            idx + 1,
+            pl.runtime.badge(),
+            pl.dir_name,
+            pl.version,
+            pl.roles_label(),
+            pl.build_status.label(),
+            pl.dir.display()
           );
         }
       }
@@ -214,23 +230,136 @@ async fn run_cli(cli: Cli) -> Result<()> {
       }
       Ok(())
     }
-    Some(Commands::Run { dir, dry_run }) => {
-      let config_file = if dir.is_file() {
-        dir.clone()
-      } else {
-        dir.join("config.yml")
-      };
-      let (project, mgr_cfg) = load_managed_project(&config_file, None)?;
-      let manager = ProjectManager::new(project, mgr_cfg)?;
+    Some(Commands::Run { dir, dry_run, root }) => {
+      let config_file = resolve_config_path_arg(&dir);
+      let loaded = load_project_from_config(&config_file, None, root.as_deref())?;
+      let manager = loaded.into_project_manager(!dry_run).await?;
       manager.start().await?;
       if dry_run {
         manager.stop().await?;
         return Ok(());
       }
-      let _ = tokio::signal::ctrl_c().await;
+      tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        () = manager.wait_stopped() => {}
+      }
       manager.stop().await?;
       Ok(())
     }
+    Some(Commands::Start { dir, root }) => {
+      let project_dir = if dir.is_file() {
+        dir
+          .parent()
+          .map(PathBuf::from)
+          .unwrap_or_else(|| PathBuf::from("."))
+      } else {
+        dir
+      };
+      spawn_background_project(&project_dir, root.as_deref()).await?;
+      println!("Started project at {}", project_dir.display());
+      Ok(())
+    }
+    Some(Commands::Stop { dir }) => {
+      let project_dir = if dir.is_file() {
+        dir
+          .parent()
+          .map(PathBuf::from)
+          .unwrap_or_else(|| PathBuf::from("."))
+      } else {
+        dir
+      };
+      stop_background_project(&project_dir).await?;
+      println!("Stopped project at {}", project_dir.display());
+      Ok(())
+    }
+    Some(Commands::Plugin { action }) => match action {
+      PluginCommands::List { root } => {
+        let plugins = discover_workspace_plugins(&root);
+        if plugins.is_empty() {
+          println!(
+            "No workspace plugins found in {}/plugin or {}/plugins",
+            root.display(),
+            root.display()
+          );
+        } else {
+          for (idx, pl) in plugins.iter().enumerate() {
+            println!(
+              "{}. [{}] {} v{} ({}, {}, {})",
+              idx + 1,
+              pl.runtime.badge(),
+              pl.dir_name,
+              pl.version,
+              pl.roles_label(),
+              pl.build_status.label(),
+              pl.dir.display()
+            );
+          }
+        }
+        Ok(())
+      }
+      PluginCommands::New {
+        name,
+        role,
+        plugins_dir,
+        description,
+        root,
+      } => {
+        let role_kind = if role.eq_ignore_ascii_case("impl") {
+          ProjectKind::Impl
+        } else {
+          ProjectKind::App
+        };
+        let opts = ScaffoldRustPluginOptions {
+          name,
+          role: role_kind,
+          use_plugins_dir: plugins_dir,
+          description,
+        };
+        let created = scaffold_rust_plugin(&root, &opts)?;
+        println!(
+          "Scaffolded [Rust] plugin '{}' at {}",
+          created.dir_name,
+          created.dir.display()
+        );
+        Ok(())
+      }
+      PluginCommands::Build { name, debug, root } => {
+        let release = !debug;
+        if name.eq_ignore_ascii_case("all") {
+          let plugins = discover_workspace_plugins(&root);
+          if plugins.is_empty() {
+            return Err(PhiliaError::msg("no workspace plugins found to build"));
+          }
+          for pl in &plugins {
+            let out = build_plugin(pl, release).await?;
+            println!(
+              "Built [{}] {}: {}",
+              pl.runtime.badge(),
+              pl.dir_name,
+              out.display()
+            );
+          }
+        } else {
+          let pl = find_workspace_plugin(&root, &name)
+            .ok_or_else(|| PhiliaError::msg(format!("plugin '{name}' not found")))?;
+          let out = build_plugin(&pl, release).await?;
+          println!(
+            "Built [{}] {}: {}",
+            pl.runtime.badge(),
+            pl.dir_name,
+            out.display()
+          );
+        }
+        Ok(())
+      }
+      PluginCommands::Remove { name, root } => {
+        let pl = find_workspace_plugin(&root, &name)
+          .ok_or_else(|| PhiliaError::msg(format!("plugin '{name}' not found")))?;
+        remove_workspace_plugin(&pl)?;
+        println!("Removed plugin '{}' ({})", pl.dir_name, pl.dir.display());
+        Ok(())
+      }
+    },
   }
 }
 

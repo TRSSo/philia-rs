@@ -525,7 +525,8 @@ pub async fn handle_action(
       if res.data == FileDataKind::Binary
         && let Some(ref b64) = res.binary
       {
-        obj["base64"] = json!(b64);
+        let clean = b64.strip_prefix("base64://").unwrap_or(b64.as_str());
+        obj["base64"] = json!(clean);
       }
       Ok(obj)
     }

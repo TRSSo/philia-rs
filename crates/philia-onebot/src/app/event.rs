@@ -38,20 +38,31 @@ fn convert_message_event(self_id: i64, event: &PhiliaEvent) -> Value {
   if event.scene == "group" {
     let group_id = event.group.as_ref().map(|g| parse_i64(&g.id)).unwrap_or(0);
     let member = event.member.as_ref();
-    let card = member
-      .map(|m| {
-        if m.card.is_empty() {
-          m.name.clone()
-        } else {
-          m.card.clone()
-        }
-      })
+    let card = event
+      .sender_card()
+      .map(ToOwned::to_owned)
+      .or_else(|| member.map(|m| m.name.clone()))
       .unwrap_or_else(|| event.user.name.clone());
     let nickname = member
       .map(|m| m.name.clone())
+      .filter(|s| !s.is_empty())
       .unwrap_or_else(|| event.user.name.clone());
-    let role = role_str(member.and_then(|m| m.role));
-    let title = member.and_then(|m| m.title.clone()).unwrap_or_default();
+    let role = member
+      .and_then(|m| m.role)
+      .map(|r| role_str(Some(r)))
+      .or_else(|| event.user.extra.get("role").and_then(Value::as_str))
+      .unwrap_or("member");
+    let title = member
+      .and_then(|m| m.title.clone())
+      .or_else(|| {
+        event
+          .user
+          .extra
+          .get("title")
+          .and_then(Value::as_str)
+          .map(ToOwned::to_owned)
+      })
+      .unwrap_or_default();
     json!({
         "post_type": post_type,
         "message_type": "group",
@@ -185,24 +196,40 @@ fn convert_notice_event(self_id: i64, event: &PhiliaEvent) -> Result<Value> {
           }
       }))
     }
-    "group_essence" | "essence" => Ok(json!({
-        "post_type": "notice",
-        "notice_type": "essence",
-        "sub_type": event.state.as_deref().unwrap_or("add"),
-        "self_id": self_id,
-        "time": event.time,
-        "group_id": group_id,
-        "sender_id": target_id,
-        "operator_id": operator_id,
-        "message_id": message_id,
-    })),
-    "group_message_reaction" | "message_reaction" => {
+    "group_essence" | "essence" | "group_essence_message_add" | "group_essence_message_del" => {
+      let sub_type = match event.scene.as_str() {
+        "group_essence_message_add" => "add",
+        "group_essence_message_del" => "delete",
+        _ => event.state.as_deref().unwrap_or("add"),
+      };
+      Ok(json!({
+          "post_type": "notice",
+          "notice_type": "essence",
+          "sub_type": sub_type,
+          "self_id": self_id,
+          "time": event.time,
+          "group_id": group_id,
+          "sender_id": target_id,
+          "operator_id": operator_id,
+          "message_id": message_id,
+      }))
+    }
+    "group_message_reaction"
+    | "message_reaction"
+    | "group_message_reaction_add"
+    | "group_message_reaction_del"
+    | "user_message_reaction_add"
+    | "user_message_reaction_del" => {
       let emoji_id = event
         .reaction
         .as_ref()
         .map(|r| r.id.clone())
         .unwrap_or_default();
-      let is_add = event.state.as_deref() != Some("remove");
+      let is_add = match event.scene.as_str() {
+        "group_message_reaction_del" | "user_message_reaction_del" => false,
+        "group_message_reaction_add" | "user_message_reaction_add" => true,
+        _ => event.state.as_deref() != Some("remove") && event.state.as_deref() != Some("del"),
+      };
       Ok(json!({
           "post_type": "notice",
           "notice_type": "group_msg_emoji_like",
@@ -214,6 +241,119 @@ fn convert_notice_event(self_id: i64, event: &PhiliaEvent) -> Result<Value> {
           "is_add": is_add,
           "likes": [{ "emoji_id": emoji_id, "count": 1 }],
       }))
+    }
+    "group_admin_change" => {
+      let sub_type = match event.state.as_deref() {
+        Some("unset") | Some("member") | Some("remove") => "unset",
+        _ => "set",
+      };
+      Ok(json!({
+          "post_type": "notice",
+          "notice_type": "group_admin",
+          "sub_type": sub_type,
+          "self_id": self_id,
+          "time": event.time,
+          "group_id": group_id,
+          "user_id": target_id,
+      }))
+    }
+    "group_ban" => {
+      let duration = event
+        .change
+        .as_ref()
+        .and_then(|c| c.get("mute_time").or_else(|| c.get("duration")))
+        .and_then(Value::as_i64)
+        .unwrap_or_else(|| {
+          if event.state.as_deref() == Some("lift_ban") {
+            0
+          } else {
+            60
+          }
+        });
+      let sub_type =
+        event
+          .state
+          .as_deref()
+          .unwrap_or(if duration > 0 { "ban" } else { "lift_ban" });
+      Ok(json!({
+          "post_type": "notice",
+          "notice_type": "group_ban",
+          "sub_type": sub_type,
+          "self_id": self_id,
+          "time": event.time,
+          "group_id": group_id,
+          "operator_id": operator_id,
+          "user_id": target_id,
+          "duration": duration,
+      }))
+    }
+    "group_member_info" => {
+      if let Some(change) = event.change.as_ref() {
+        if let Some(role) = change.get("role").and_then(Value::as_str) {
+          let sub_type = if role == "admin" || role == "owner" {
+            "set"
+          } else {
+            "unset"
+          };
+          return Ok(json!({
+              "post_type": "notice",
+              "notice_type": "group_admin",
+              "sub_type": sub_type,
+              "self_id": self_id,
+              "time": event.time,
+              "group_id": group_id,
+              "user_id": target_id,
+          }));
+        }
+        if let Some(mute_time) = change.get("mute_time").and_then(Value::as_i64) {
+          let now = event.time;
+          let duration = if mute_time <= 0 {
+            0
+          } else if mute_time > now {
+            mute_time - now
+          } else {
+            mute_time
+          };
+          let sub_type = if duration > 0 { "ban" } else { "lift_ban" };
+          return Ok(json!({
+              "post_type": "notice",
+              "notice_type": "group_ban",
+              "sub_type": sub_type,
+              "self_id": self_id,
+              "time": event.time,
+              "group_id": group_id,
+              "operator_id": operator_id,
+              "user_id": target_id,
+              "duration": duration,
+          }));
+        }
+      }
+      Err(PhiliaError::msg(
+        "不支持的 Philia 群成员变更通知: group_member_info",
+      ))
+    }
+    "group_info" => {
+      if let Some(whole_mute) = event
+        .change
+        .as_ref()
+        .and_then(|c| c.get("whole_mute"))
+        .and_then(Value::as_bool)
+      {
+        return Ok(json!({
+            "post_type": "notice",
+            "notice_type": "group_ban",
+            "sub_type": if whole_mute { "ban" } else { "lift_ban" },
+            "self_id": self_id,
+            "time": event.time,
+            "group_id": group_id,
+            "operator_id": operator_id,
+            "user_id": 0,
+            "duration": if whole_mute { -1 } else { 0 },
+        }));
+      }
+      Err(PhiliaError::msg(
+        "不支持的 Philia 群信息变更通知: group_info",
+      ))
     }
     other => Err(PhiliaError::msg(format!(
       "不支持的 Philia 通知事件: {other}"

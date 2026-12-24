@@ -1,17 +1,201 @@
+use std::fmt;
 use std::io::{Read, Write};
 
+use base64::Engine as _;
 use crc32fast::Hasher as Crc32Hasher;
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use md5::Md5;
 use philia_util::{PhiliaError, Result};
-use serde::{Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde::de::{DeserializeOwned, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Map, Number, Value};
 use sha2::Sha256;
 use sha3::Sha3_512;
 
 pub const DEFAULT_ENCODERS: &[&str] = &["MsgPack", "JSON"];
 pub const DEFAULT_VERIFIES: &[&str] = &["None", "CRC32", "MD5", "SHA256", "SHA3-512"];
 pub const COMPRESS_ALGORITHMS: &[&str] = &["ZSTD", "GZIP"];
+
+/// Serde wrapper around `serde_json::Value` that losslessly accepts MessagePack
+/// binary (`bin`) payloads as `"base64://<STANDARD>"`, non-string map keys, and
+/// non-finite floats without failing deserialization.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlexibleValue(pub Value);
+
+impl From<FlexibleValue> for Value {
+  fn from(value: FlexibleValue) -> Self {
+    value.0
+  }
+}
+
+impl From<Value> for FlexibleValue {
+  fn from(value: Value) -> Self {
+    Self(value)
+  }
+}
+
+impl Serialize for FlexibleValue {
+  fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    self.0.serialize(serializer)
+  }
+}
+
+struct FlexibleMapKey(String);
+
+impl<'de> Deserialize<'de> for FlexibleMapKey {
+  fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+    struct KeyVisitor;
+
+    impl<'de> Visitor<'de> for KeyVisitor {
+      type Value = FlexibleMapKey;
+
+      fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a map key convertible to string")
+      }
+
+      fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+        Ok(FlexibleMapKey(v.to_owned()))
+      }
+
+      fn visit_string<E: serde::de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
+        Ok(FlexibleMapKey(v))
+      }
+
+      fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> std::result::Result<Self::Value, E> {
+        match std::str::from_utf8(v) {
+          Ok(s) => Ok(FlexibleMapKey(s.to_owned())),
+          Err(_) => Ok(FlexibleMapKey(format!(
+            "base64://{}",
+            base64::engine::general_purpose::STANDARD.encode(v)
+          ))),
+        }
+      }
+
+      fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+        Ok(FlexibleMapKey(v.to_string()))
+      }
+
+      fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+        Ok(FlexibleMapKey(v.to_string()))
+      }
+
+      fn visit_bool<E: serde::de::Error>(self, v: bool) -> std::result::Result<Self::Value, E> {
+        Ok(FlexibleMapKey(v.to_string()))
+      }
+    }
+
+    deserializer.deserialize_any(KeyVisitor)
+  }
+}
+
+impl<'de> Deserialize<'de> for FlexibleValue {
+  fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+    struct FlexVisitor;
+
+    impl<'de> Visitor<'de> for FlexVisitor {
+      type Value = FlexibleValue;
+
+      fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON or MessagePack value")
+      }
+
+      fn visit_bool<E: serde::de::Error>(self, v: bool) -> std::result::Result<Self::Value, E> {
+        Ok(FlexibleValue(Value::Bool(v)))
+      }
+
+      fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+        Ok(FlexibleValue(Value::Number(v.into())))
+      }
+
+      fn visit_i128<E: serde::de::Error>(self, v: i128) -> std::result::Result<Self::Value, E> {
+        if let Ok(n) = i64::try_from(v) {
+          Ok(FlexibleValue(Value::Number(n.into())))
+        } else {
+          Ok(FlexibleValue(Value::String(v.to_string())))
+        }
+      }
+
+      fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+        Ok(FlexibleValue(Value::Number(v.into())))
+      }
+
+      fn visit_u128<E: serde::de::Error>(self, v: u128) -> std::result::Result<Self::Value, E> {
+        if let Ok(n) = u64::try_from(v) {
+          Ok(FlexibleValue(Value::Number(n.into())))
+        } else {
+          Ok(FlexibleValue(Value::String(v.to_string())))
+        }
+      }
+
+      fn visit_f64<E: serde::de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+        Ok(FlexibleValue(
+          Number::from_f64(v).map_or(Value::Null, Value::Number),
+        ))
+      }
+
+      fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+        Ok(FlexibleValue(Value::String(v.to_owned())))
+      }
+
+      fn visit_string<E: serde::de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
+        Ok(FlexibleValue(Value::String(v)))
+      }
+
+      fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> std::result::Result<Self::Value, E> {
+        Ok(FlexibleValue(Value::String(format!(
+          "base64://{}",
+          base64::engine::general_purpose::STANDARD.encode(v)
+        ))))
+      }
+
+      fn visit_byte_buf<E: serde::de::Error>(
+        self,
+        v: Vec<u8>,
+      ) -> std::result::Result<Self::Value, E> {
+        self.visit_bytes(&v)
+      }
+
+      fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+        Ok(FlexibleValue(Value::Null))
+      }
+
+      fn visit_some<D2: Deserializer<'de>>(
+        self,
+        deserializer: D2,
+      ) -> std::result::Result<Self::Value, D2::Error> {
+        Deserialize::deserialize(deserializer)
+      }
+
+      fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+        Ok(FlexibleValue(Value::Null))
+      }
+
+      fn visit_seq<A: SeqAccess<'de>>(
+        self,
+        mut seq: A,
+      ) -> std::result::Result<Self::Value, A::Error> {
+        let mut vec = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        while let Some(elem) = seq.next_element::<FlexibleValue>()? {
+          vec.push(elem.0);
+        }
+        Ok(FlexibleValue(Value::Array(vec)))
+      }
+
+      fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut map: A,
+      ) -> std::result::Result<Self::Value, A::Error> {
+        let mut out = Map::new();
+        while let Some((key, val)) = map.next_entry::<FlexibleMapKey, FlexibleValue>()? {
+          out.insert(key.0, val.0);
+        }
+        Ok(FlexibleValue(Value::Object(out)))
+      }
+    }
+
+    deserializer.deserialize_any(FlexVisitor)
+  }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Codec {
@@ -47,6 +231,17 @@ impl Codec {
   pub fn decode<T: DeserializeOwned>(self, data: &[u8]) -> Result<T> {
     match self {
       Self::MsgPack => rmp_serde::from_slice(data)
+        .map_err(|e| PhiliaError::new("DecodeError", format!("MsgPack decode failed: {e}"))),
+      Self::Json => serde_json::from_slice(data)
+        .map_err(|e| PhiliaError::new("DecodeError", format!("JSON decode failed: {e}"))),
+    }
+  }
+
+  /// Decode into `serde_json::Value`, converting MessagePack `bin` fields into `"base64://..."`.
+  pub fn decode_flexible_value(self, data: &[u8]) -> Result<Value> {
+    match self {
+      Self::MsgPack => rmp_serde::from_slice::<FlexibleValue>(data)
+        .map(|v| v.0)
         .map_err(|e| PhiliaError::new("DecodeError", format!("MsgPack decode failed: {e}"))),
       Self::Json => serde_json::from_slice(data)
         .map_err(|e| PhiliaError::new("DecodeError", format!("JSON decode failed: {e}"))),
@@ -382,7 +577,8 @@ impl Encoder {
   }
 
   pub fn decode_value(&self, data: &[u8]) -> Result<Value> {
-    self.decode(data)
+    let verified = self.decode_transform.decode(data)?;
+    self.decode_codec.decode_flexible_value(verified.as_ref())
   }
 }
 
