@@ -203,7 +203,10 @@ async fn connect_raw(path: &str) -> Result<RawSocket> {
         }
         Err(abstract_err) => {
           if !path.starts_with('\0')
-            && socket_path.exists()
+            && {
+              use std::os::unix::fs::FileTypeExt;
+              std::fs::symlink_metadata(&socket_path).is_ok_and(|m| m.file_type().is_socket())
+            }
             && let Ok(stream) = tokio::net::UnixStream::connect(&socket_path).await
           {
             return Ok(RawSocket::Unix(stream));
@@ -239,7 +242,7 @@ async fn connect_raw(path: &str) -> Result<RawSocket> {
       loop {
         match ClientOptions::new().open(&pipe_path) {
           Ok(client) => return Ok(RawSocket::NamedPipe(client)),
-          Err(err) if err.raw_os_error() == Some(231) && attempts < 10 => {
+          Err(err) if err.raw_os_error() == Some(231) && attempts < 40 => {
             attempts += 1;
             tokio::time::sleep(Duration::from_millis(10)).await;
           }

@@ -150,7 +150,7 @@ impl DiscoveredPlugin {
 }
 
 pub fn executable_filename(bin_name: &str) -> String {
-  if cfg!(windows) && !bin_name.ends_with(".exe") {
+  if cfg!(windows) && !bin_name.to_ascii_lowercase().ends_with(".exe") {
     format!("{bin_name}.exe")
   } else {
     bin_name.to_string()
@@ -171,31 +171,51 @@ pub fn resolve_rust_plugin_binary(
     None
   };
 
-  let mut candidates: Vec<(PathBuf, PluginBuildStatus)> = vec![
-    (
-      plugin_dir.join("target").join("release").join(&exe),
+  let mut target_dirs = Vec::with_capacity(2);
+  if let Some(env_target) = std::env::var_os("CARGO_TARGET_DIR")
+    && !env_target.is_empty()
+  {
+    let env_path = PathBuf::from(env_target);
+    let resolved_target = if env_path.is_absolute() {
+      env_path
+    } else {
+      plugin_dir.join(env_path)
+    };
+    target_dirs.push(resolved_target);
+  }
+  let local_target = plugin_dir.join("target");
+  if !target_dirs.contains(&local_target) {
+    target_dirs.push(local_target);
+  }
+
+  let mut candidates: Vec<(PathBuf, PluginBuildStatus)> = Vec::new();
+  for target_dir in &target_dirs {
+    candidates.push((
+      target_dir.join("release").join(&exe),
       PluginBuildStatus::BuiltRelease,
-    ),
-    (
-      plugin_dir.join("target").join("debug").join(&exe),
+    ));
+    candidates.push((
+      target_dir.join("debug").join(&exe),
       PluginBuildStatus::BuiltDebug,
-    ),
-    (plugin_dir.join(&exe), PluginBuildStatus::Prebuilt),
-    (
-      plugin_dir.join("bin").join(&exe),
-      PluginBuildStatus::Prebuilt,
-    ),
-  ];
+    ));
+  }
+  candidates.push((plugin_dir.join(&exe), PluginBuildStatus::Prebuilt));
+  candidates.push((
+    plugin_dir.join("bin").join(&exe),
+    PluginBuildStatus::Prebuilt,
+  ));
 
   if let Some(alt) = hyphen_alt {
-    candidates.push((
-      plugin_dir.join("target").join("release").join(&alt),
-      PluginBuildStatus::BuiltRelease,
-    ));
-    candidates.push((
-      plugin_dir.join("target").join("debug").join(&alt),
-      PluginBuildStatus::BuiltDebug,
-    ));
+    for target_dir in &target_dirs {
+      candidates.push((
+        target_dir.join("release").join(&alt),
+        PluginBuildStatus::BuiltRelease,
+      ));
+      candidates.push((
+        target_dir.join("debug").join(&alt),
+        PluginBuildStatus::BuiltDebug,
+      ));
+    }
     candidates.push((plugin_dir.join(&alt), PluginBuildStatus::Prebuilt));
     candidates.push((
       plugin_dir.join("bin").join(&alt),
@@ -308,10 +328,10 @@ fn parse_cargo_toml(content: &str) -> ParsedCargoMetadata {
         }
       }
       "package.metadata.philia" => match key {
-        "role" | "kind" => out.philia_role = unquote_toml_str(val),
+        "role" | "kind" | "type" => out.philia_role = unquote_toml_str(val),
         "bin" => out.philia_bin = unquote_toml_str(val),
-        "display_name" => out.philia_display_name = unquote_toml_str(val),
-        "description" => out.philia_description = unquote_toml_str(val),
+        "display_name" | "name" => out.philia_display_name = unquote_toml_str(val),
+        "description" | "desc" => out.philia_description = unquote_toml_str(val),
         "args" => out.philia_args = parse_toml_string_array(val),
         _ => {}
       },
@@ -346,20 +366,15 @@ fn inspect_rust_plugin_dir(
     return None;
   }
   let meta = parse_cargo_toml(&content);
-  let package_name = meta.name.unwrap_or_else(|| dir_name.to_string());
-  let version = meta.version.unwrap_or_else(|| "0.0.1".to_string());
-  let description = meta
-    .philia_description
-    .or(meta.description)
-    .unwrap_or_else(|| "Rust Philia plugin".to_string());
-  let display_name = meta
-    .philia_display_name
-    .unwrap_or_else(|| dir_name.to_string());
-  let yml_meta: Option<serde_yaml_ng::Value> = [dir.join("philia.yml"), dir.join("philia.yaml")]
-    .into_iter()
-    .find(|p| p.is_file())
-    .and_then(|p| std::fs::read_to_string(p).ok())
-    .and_then(|s| serde_yaml_ng::from_str(&s).ok());
+  let yml_meta: Option<serde_yaml_ng::Value> = [
+    dir.join("philia.yml"),
+    dir.join("philia.yaml"),
+    dir.join("philia.json"),
+  ]
+  .into_iter()
+  .find(|p| p.is_file())
+  .and_then(|p| std::fs::read_to_string(p).ok())
+  .and_then(|s| serde_yaml_ng::from_str(&s).ok());
   let yml_str = |key: &str| -> Option<String> {
     yml_meta
       .as_ref()
@@ -367,6 +382,35 @@ fn inspect_rust_plugin_dir(
       .and_then(serde_yaml_ng::Value::as_str)
       .map(ToString::to_string)
   };
+  let package_name = meta
+    .name
+    .or_else(|| yml_str("name"))
+    .unwrap_or_else(|| dir_name.to_string());
+  let version = meta
+    .version
+    .or_else(|| yml_str("version"))
+    .unwrap_or_else(|| "0.0.1".to_string());
+  let description = yml_str("description")
+    .or_else(|| yml_str("desc"))
+    .or(meta.philia_description)
+    .or(meta.description)
+    .unwrap_or_else(|| "Rust Philia plugin".to_string());
+  let display_name = yml_str("display_name")
+    .or_else(|| yml_str("name"))
+    .or(meta.philia_display_name)
+    .unwrap_or_else(|| dir_name.to_string());
+  let yml_args: Option<Vec<String>> = yml_meta
+    .as_ref()
+    .and_then(|v| v.get("args"))
+    .and_then(serde_yaml_ng::Value::as_sequence)
+    .map(|seq| {
+      seq
+        .iter()
+        .filter_map(serde_yaml_ng::Value::as_str)
+        .map(ToString::to_string)
+        .collect()
+    })
+    .filter(|v: &Vec<String>| !v.is_empty());
   let bin_name = yml_str("bin")
     .or(meta.philia_bin)
     .or(meta.default_run)
@@ -374,6 +418,7 @@ fn inspect_rust_plugin_dir(
     .unwrap_or_else(|| package_name.clone());
   let role_override = yml_str("role")
     .or_else(|| yml_str("kind"))
+    .or_else(|| yml_str("type"))
     .or(meta.philia_role);
   let roles = parse_roles_str(role_override.as_deref());
   let (entry_path, build_status) = resolve_rust_plugin_binary(dir, &bin_name);
@@ -390,7 +435,7 @@ fn inspect_rust_plugin_dir(
     container_dir: container_dir.to_string(),
     bin_name: Some(bin_name),
     entry_path,
-    default_args: meta.philia_args,
+    default_args: yml_args.unwrap_or(meta.philia_args),
     build_status,
   })
 }
@@ -452,7 +497,11 @@ fn inspect_ts_plugin_dir(
   if roles.is_empty() {
     let role_meta = pkg_val
       .get("philia")
-      .and_then(|p| p.get("role"))
+      .and_then(|p| {
+        p.get("role")
+          .or_else(|| p.get("kind"))
+          .or_else(|| p.get("type"))
+      })
       .and_then(Value::as_str);
     roles = parse_roles_str(role_meta);
   }
@@ -618,7 +667,9 @@ pub fn scaffold_rust_plugin(
   };
 
   let cargo_toml = format!(
-    r#"[package]
+    r#"[workspace]
+
+[package]
 name = "{name}"
 description = "{desc}"
 version = "0.0.1"
@@ -663,10 +714,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use philia_connect::HandleMap;
-use philia_plugin::{{HandlerFuture, PluginBuilder, PluginContext, PluginManager, RuleFlags}};
+use philia_plugin::{{CommandConfig, PluginAppConfig, PluginAppHost, PluginBuilder, PluginManager}};
 use philia_project::{{
-  ConfigBuilder, LoggerConfig, ManagedProject, ManagerConfig, PhiliaRpcClientConn,
-  PhiliaRpcConfig, PhiliaRpcRole, ProjectManager,
+  ConfigBuilder, LoggerConfig, ManagedProject, ManagerConfig, PhiliaRpcClientConn, PhiliaRpcConfig,
+  PhiliaRpcRole, ProjectManager,
 }};
 use philia_protocol::{{MessageSegment, PhiliaEvent}};
 use philia_util::{{PhiliaError, Result, new_ulid}};
@@ -680,9 +731,9 @@ pub struct AppConfig {{
   pub name: String,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub plugin: Option<String>,
+  #[serde(default)]
+  pub command: CommandConfig,
   pub philia: PhiliaRpcConfig,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub prefix: Option<Vec<String>>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub logger: Option<LoggerConfig>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -695,8 +746,8 @@ impl AppConfig {{
       id: new_ulid(),
       name: name.to_string(),
       plugin: Some("{name}".to_string()),
+      command: CommandConfig::default(),
       philia: ConfigBuilder::philia_socket_client("Impl/Philia")?,
-      prefix: Some(vec!["#".to_string(), "/".to_string()]),
       logger: None,
       manager: None,
     }})
@@ -713,20 +764,27 @@ impl AppConfig {{
 
   pub fn verify(&self) -> Result<()> {{
     if self.name.trim().is_empty() {{
-      return Err(PhiliaError::new("TypeError", "project name cannot be empty"));
+      return Err(PhiliaError::new(
+        "TypeError",
+        "project name cannot be empty",
+      ));
     }}
+    self.command.verify()?;
     self.philia.verify()
   }}
 }}
 
 pub fn register_plugins(pm: &mut PluginManager) -> Result<()> {{
   let plugin = PluginBuilder::new("{name}", "{desc}")
-    .rule("^#?ping$", RuleFlags::new().with_case_insensitive(), |ctx| -> HandlerFuture {{
-      Box::pin(async move {{
-        ctx.reply_text("pong ({name})", false).await?;
-        Ok(true)
-      }})
-    }})?
+    .command_exact("ping", None, |ctx, args| async move {{
+      let reply = if args.is_empty() {{
+        "pong ({name})".to_string()
+      }} else {{
+        format!("pong ({name}): {{args}}")
+      }};
+      ctx.reply(vec![MessageSegment::text(reply)]).await?;
+      Ok(())
+    }})
     .build();
   pm.register(plugin);
   Ok(())
@@ -735,22 +793,23 @@ pub fn register_plugins(pm: &mut PluginManager) -> Result<()> {{
 pub struct PluginRunner {{
   config: AppConfig,
   base_dir: std::path::PathBuf,
-  plugins: Arc<PluginManager>,
+  host: Arc<PluginAppHost>,
   conn: Mutex<Option<PhiliaRpcClientConn>>,
 }}
 
 impl PluginRunner {{
   pub fn new(config: AppConfig, base_dir: impl Into<std::path::PathBuf>) -> Result<Arc<Self>> {{
     config.verify()?;
-    let mut pm = PluginManager::new();
-    if let Some(ref prefixes) = config.prefix {{
-      pm.set_prefixes(prefixes.clone());
-    }}
-    register_plugins(&mut pm)?;
+    let mut host = PluginAppHost::new(PluginAppConfig::new(
+      config.id.clone(),
+      config.name.clone(),
+      config.command.clone(),
+    ))?;
+    register_plugins(&mut host.manager)?;
     Ok(Arc::new(Self {{
       config,
       base_dir: base_dir.into(),
-      plugins: Arc::new(pm),
+      host: Arc::new(host),
       conn: Mutex::new(None),
     }}))
   }}
@@ -767,22 +826,16 @@ impl ManagedProject for PluginRunner {{
   }}
 
   async fn start(&self) -> Result<()> {{
+    self.host.start().await;
     if self.config.philia.role == PhiliaRpcRole::Client {{
-      let plugins = Arc::clone(&self.plugins);
-      let api_slot: Arc<Mutex<Option<Arc<dyn philia_protocol::PhiliaApi>>>> =
-        Arc::new(Mutex::new(None));
-      let slot_for_ev = Arc::clone(&api_slot);
+      let host_ref = Arc::clone(&self.host);
       let handle = HandleMap::new();
-      handle.set("onPhiliaEvent", move |params, _ep| {{
-        let plugins = Arc::clone(&plugins);
-        let slot = Arc::clone(&slot_for_ev);
+      handle.set("onPhiliaEvent", move |params, ep| {{
+        let host_ref = Arc::clone(&host_ref);
         async move {{
           let ev: PhiliaEvent = serde_json::from_value(params)
             .map_err(|e| PhiliaError::msg(format!("invalid event: {{e}}")))?;
-          if let Some(api) = slot.lock().await.clone() {{
-            let mut ctx = PluginContext::new(ev, api);
-            let _ = plugins.dispatch(&mut ctx).await;
-          }}
+          let _ = host_ref.dispatch_event(ep.id(), ev).await;
           Ok(Value::Null)
         }}
       }});
@@ -792,11 +845,16 @@ impl ManagedProject for PluginRunner {{
         Some(&self.base_dir),
       )
       .await?;
-      *api_slot.lock().await = Some(Arc::clone(&conn.api));
-      let _ = conn
-        .api
-        .send_msg("user", "system", vec![MessageSegment::text("{name} ready")])
-        .await;
+      if let Ok(self_info) = conn.api.get_self_info(false).await {{
+        self
+          .host
+          .connect_client(
+            conn.endpoint.id().to_string(),
+            Arc::clone(&conn.api),
+            self_info,
+          )
+          .await;
+      }}
       conn.subscribe_all("onPhiliaEvent").await?;
       *self.conn.lock().await = Some(conn);
     }}
@@ -805,8 +863,10 @@ impl ManagedProject for PluginRunner {{
 
   async fn stop(&self) -> Result<()> {{
     if let Some(conn) = self.conn.lock().await.take() {{
+      self.host.disconnect_client(conn.endpoint.id()).await;
       conn.close().await;
     }}
+    self.host.stop().await;
     Ok(())
   }}
 }}
@@ -818,7 +878,8 @@ pub async fn run_from_config(config_path: &Path) -> Result<()> {{
     .map(Path::to_path_buf)
     .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
   let runner = PluginRunner::new(cfg.clone(), base_dir.clone())?;
-  let hosted = std::env::var_os("PHILIA_MANAGER_HOSTED").is_some();
+  let hosted = std::env::var_os("PHILIA_MANAGER_HOSTED").is_some()
+    || std::env::var_os("PHILIA_MANAGED").is_some();
   let mgr_cfg = cfg.manager.unwrap_or_default();
   let manager = if hosted {{
     ProjectManager::new(runner, mgr_cfg)?
@@ -826,9 +887,28 @@ pub async fn run_from_config(config_path: &Path) -> Result<()> {{
     ProjectManager::with_dir(runner, mgr_cfg, base_dir)?
   }};
   manager.start().await?;
-  tokio::select! {{
-    _ = tokio::signal::ctrl_c() => {{}}
-    () = manager.wait_stopped() => {{}}
+  #[cfg(unix)]
+  {{
+    let mut sigterm =
+      tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    tokio::select! {{
+      _ = tokio::signal::ctrl_c() => {{}}
+      _ = async {{
+        if let Some(ref mut s) = sigterm {{
+          let _ = s.recv().await;
+        }} else {{
+          std::future::pending::<()>().await;
+        }}
+      }} => {{}}
+      () = manager.wait_stopped() => {{}}
+    }}
+  }}
+  #[cfg(not(unix))]
+  {{
+    tokio::select! {{
+      _ = tokio::signal::ctrl_c() => {{}}
+      () = manager.wait_stopped() => {{}}
+    }}
   }}
   manager.stop().await
 }}
@@ -836,14 +916,18 @@ pub async fn run_from_config(config_path: &Path) -> Result<()> {{
   );
 
   let main_rs = format!(
-    r##"use std::path::PathBuf;
+    r##"use std::path::{{Path, PathBuf}};
 use std::process::ExitCode;
 
 use clap::{{Parser, Subcommand}};
 use {crate_ident}::{{AppConfig, run_from_config}};
 
 #[derive(Debug, Parser)]
-#[command(name = "{name}", version, about = "{desc}")]
+#[command(
+  name = "{name}",
+  version,
+  about = "{desc}"
+)]
 struct Cli {{
   #[arg(short, long, global = true, default_value = "config.yml")]
   config: PathBuf,
@@ -859,20 +943,53 @@ enum Commands {{
     #[arg(short, long)]
     force: bool,
   }},
-  Check,
-  Run,
+  Check {{
+    #[arg(default_value = "config.yml")]
+    file: PathBuf,
+  }},
+  Run {{
+    #[arg(default_value = ".")]
+    dir: PathBuf,
+  }},
 }}
 
-fn resolve_config(cli_path: PathBuf) -> PathBuf {{
-  if cli_path == PathBuf::from("config.yml") {{
-    if let Ok(env_cfg) = std::env::var("PHILIA_CONFIG")
+fn resolve_config(cli_path: PathBuf, positional: Option<PathBuf>) -> PathBuf {{
+  if cli_path.as_path() != Path::new("config.yml") {{
+    return if cli_path.is_dir() {{
+      if cli_path.join("config.yml").is_file() {{
+        cli_path.join("config.yml")
+      }} else if cli_path.join("config.yaml").is_file() {{
+        cli_path.join("config.yaml")
+      }} else {{
+        cli_path.join("config.yml")
+      }}
+    }} else {{
+      cli_path
+    }};
+  }}
+  if let Some(pos) = positional
+    && pos.as_path() != Path::new(".")
+    && pos.as_path() != Path::new("config.yml")
+  {{
+    return if pos.is_dir() {{
+      if pos.join("config.yaml").is_file() && !pos.join("config.yml").is_file() {{
+        pos.join("config.yaml")
+      }} else {{
+        pos.join("config.yml")
+      }}
+    }} else {{
+      pos
+    }};
+  }}
+  for var in ["PHILIA_CONFIG", "PHILIA_CONFIG_PATH"] {{
+    if let Ok(env_cfg) = std::env::var(var)
       && !env_cfg.trim().is_empty()
     {{
       return PathBuf::from(env_cfg);
     }}
-    if !cli_path.exists() && PathBuf::from("config.yaml").is_file() {{
-      return PathBuf::from("config.yaml");
-    }}
+  }}
+  if !cli_path.exists() && PathBuf::from("config.yaml").is_file() {{
+    return PathBuf::from("config.yaml");
   }}
   cli_path
 }}
@@ -885,10 +1002,11 @@ async fn main() -> ExitCode {{
   let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
   let cli = Cli::parse();
-  let config_path = resolve_config(cli.config);
-
-  let res = match cli.command.unwrap_or(Commands::Run) {{
+  let res = match cli.command.unwrap_or_else(|| Commands::Run {{
+    dir: PathBuf::from("."),
+  }}) {{
     Commands::Init {{ name, force }} => {{
+      let config_path = resolve_config(cli.config, None);
       if config_path.exists() && !force {{
         Err(philia_util::PhiliaError::msg(format!(
           "{{}} already exists (pass --force to overwrite)",
@@ -903,10 +1021,16 @@ async fn main() -> ExitCode {{
         }})
       }}
     }}
-    Commands::Check => AppConfig::load(&config_path).map(|cfg| {{
-      println!("OK: {{}}", cfg.name);
-    }}),
-    Commands::Run => run_from_config(&config_path).await,
+    Commands::Check {{ file }} => {{
+      let config_path = resolve_config(cli.config, Some(file));
+      AppConfig::load(&config_path).map(|cfg| {{
+        println!("OK: {{}}", cfg.name);
+      }})
+    }}
+    Commands::Run {{ dir }} => {{
+      let config_path = resolve_config(cli.config, Some(dir));
+      run_from_config(&config_path).await
+    }}
   }};
 
   match res {{
@@ -1057,8 +1181,10 @@ pub async fn build_plugin(plugin: &DiscoveredPlugin, release: bool) -> Result<Pa
       })
     }
     PluginRuntime::TypeScript => {
+      let pnpm_bin = if cfg!(windows) { "pnpm.cmd" } else { "pnpm" };
+      let npm_bin = if cfg!(windows) { "npm.cmd" } else { "npm" };
       let mut tried_pnpm = false;
-      let output = match Command::new("pnpm")
+      let output = match Command::new(pnpm_bin)
         .arg("run")
         .arg("build")
         .current_dir(&plugin.dir)
@@ -1069,7 +1195,7 @@ pub async fn build_plugin(plugin: &DiscoveredPlugin, release: bool) -> Result<Pa
           tried_pnpm = true;
           out
         }
-        Err(_) => Command::new("npm")
+        Err(_) => Command::new(npm_bin)
           .arg("run")
           .arg("build")
           .current_dir(&plugin.dir)
@@ -1258,16 +1384,68 @@ pub fn remove_workspace_plugin(plugin: &DiscoveredPlugin) -> Result<()> {
   })
 }
 
-fn infer_log_level(line: &str, default_level: LoggerLevel) -> LoggerLevel {
-  let upper = line.to_ascii_uppercase();
-  if upper.contains("[ERROR]") || upper.contains(" ERROR ") || upper.starts_with("ERROR:") {
+/// Strip ANSI CSI / OSC terminal escape sequences from child process log lines.
+pub fn strip_ansi_escapes(input: &str) -> String {
+  if !input.contains('\x1b') {
+    return input.trim_end_matches('\r').to_string();
+  }
+  let mut out = String::with_capacity(input.len());
+  let mut chars = input.chars().peekable();
+  while let Some(ch) = chars.next() {
+    if ch == '\x1b' {
+      match chars.peek().copied() {
+        Some('[') => {
+          chars.next();
+          for c in chars.by_ref() {
+            if ('@'..='~').contains(&c) {
+              break;
+            }
+          }
+        }
+        Some(']') => {
+          chars.next();
+          while let Some(c) = chars.next() {
+            if c == '\x07' {
+              break;
+            }
+            if c == '\x1b' && chars.peek() == Some(&'\\') {
+              chars.next();
+              break;
+            }
+          }
+        }
+        Some(_) => {
+          chars.next();
+        }
+        None => {}
+      }
+    } else if ch != '\r' {
+      out.push(ch);
+    }
+  }
+  out
+}
+
+fn contains_level_token(upper: &str, token: &str) -> bool {
+  upper
+    .split(|c: char| !c.is_ascii_alphabetic())
+    .any(|word| word == token)
+}
+
+fn infer_log_level(plain_line: &str, default_level: LoggerLevel) -> LoggerLevel {
+  let upper = plain_line.trim_start().to_ascii_uppercase();
+  if contains_level_token(&upper, "FATAL") {
+    LoggerLevel::FATAL
+  } else if contains_level_token(&upper, "ERROR") {
     LoggerLevel::ERROR
-  } else if upper.contains("[WARN") || upper.contains(" WARN ") {
+  } else if contains_level_token(&upper, "WARN") || contains_level_token(&upper, "WARNING") {
     LoggerLevel::WARN
-  } else if upper.contains("[DEBUG]") || upper.contains(" DEBUG ") {
+  } else if contains_level_token(&upper, "DEBUG") {
     LoggerLevel::DEBUG
-  } else if upper.contains("[TRACE]") || upper.contains(" TRACE ") {
+  } else if contains_level_token(&upper, "TRACE") {
     LoggerLevel::TRACE
+  } else if contains_level_token(&upper, "INFO") {
+    LoggerLevel::INFO
   } else {
     default_level
   }
@@ -1330,8 +1508,14 @@ impl ExternalPluginProject {
     let config_file = resolve_project_config_file(&self.project_dir)
       .unwrap_or_else(|| self.project_dir.join("config.yml"));
 
+    let expand_arg = |arg: &str| -> String {
+      arg
+        .replace("{dir}", &self.project_dir.to_string_lossy())
+        .replace("{config}", &config_file.to_string_lossy())
+    };
+
     if let Some(ref explicit_bin) = self.config.binary {
-      let bin_path = {
+      let mut bin_path = {
         let p = Path::new(explicit_bin);
         if p.is_absolute() {
           p.to_path_buf()
@@ -1339,6 +1523,12 @@ impl ExternalPluginProject {
           self.workspace_root.join(p)
         }
       };
+      if !bin_path.is_file() && cfg!(windows) {
+        let with_exe = PathBuf::from(executable_filename(&bin_path.to_string_lossy()));
+        if with_exe.is_file() {
+          bin_path = with_exe;
+        }
+      }
       if !bin_path.is_file() {
         return Err(PhiliaError::msg(format!(
           "configured plugin binary not found: {}",
@@ -1347,9 +1537,9 @@ impl ExternalPluginProject {
       }
       let mut cmd = Command::new(bin_path);
       if let Some(ref custom_args) = self.config.args {
-        cmd.args(custom_args);
+        cmd.args(custom_args.iter().map(|a| expand_arg(a)));
       } else {
-        cmd.arg("run").arg("--config").arg(&config_file);
+        cmd.arg("run").arg(&self.project_dir);
       }
       return Ok(cmd);
     }
@@ -1383,11 +1573,11 @@ impl ExternalPluginProject {
         };
         let mut cmd = Command::new(bin_path);
         if let Some(ref custom_args) = self.config.args {
-          cmd.args(custom_args);
+          cmd.args(custom_args.iter().map(|a| expand_arg(a)));
         } else if !plugin.default_args.is_empty() {
-          cmd.args(&plugin.default_args);
+          cmd.args(plugin.default_args.iter().map(|a| expand_arg(a)));
         } else {
-          cmd.arg("run").arg("--config").arg(&config_file);
+          cmd.arg("run").arg(&self.project_dir);
         }
         Ok(cmd)
       }
@@ -1419,10 +1609,12 @@ try {
 if (typeof mod.Project === "function") {
   const inst = new mod.Project(cfg);
   if (typeof inst.start === "function") await inst.start();
-  process.on("SIGTERM", async () => {
+  const shutdown = async () => {
     if (typeof inst.stop === "function") await inst.stop();
     process.exit(0);
-  });
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
 }
 "#;
         let mut cmd = Command::new("node");
@@ -1461,7 +1653,10 @@ impl ManagedProject for ExternalPluginProject {
     cmd
       .current_dir(&self.project_dir)
       .env("PHILIA_MANAGER_HOSTED", "1")
+      .env("PHILIA_MANAGED", "1")
+      .env("PHILIA_PROJECT_DIR", &self.project_dir)
       .env("PHILIA_CONFIG", &config_file)
+      .env("PHILIA_CONFIG_PATH", &config_file)
       .stdin(Stdio::null())
       .stdout(Stdio::piped())
       .stderr(Stdio::piped())
@@ -1504,7 +1699,11 @@ impl ManagedProject for ExternalPluginProject {
       let file_path = log_file_path.clone();
       tasks.push(tokio::spawn(async move {
         let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        while let Ok(Some(raw_line)) = lines.next_line().await {
+          let line = strip_ansi_escapes(&raw_line);
+          if line.trim().is_empty() {
+            continue;
+          }
           append_log_file(&file_path, "OUT", &line);
           if let Some(ref lm) = logger {
             let lvl = infer_log_level(&line, LoggerLevel::INFO);
@@ -1520,7 +1719,11 @@ impl ManagedProject for ExternalPluginProject {
       let file_path = log_file_path;
       tasks.push(tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        while let Ok(Some(raw_line)) = lines.next_line().await {
+          let line = strip_ansi_escapes(&raw_line);
+          if line.trim().is_empty() {
+            continue;
+          }
           append_log_file(&file_path, "ERR", &line);
           if let Some(ref lm) = logger {
             let lvl = infer_log_level(&line, LoggerLevel::WARN);
@@ -1538,15 +1741,31 @@ impl ManagedProject for ExternalPluginProject {
   async fn stop(&self) -> Result<()> {
     if let Some(mut child) = self.child.lock().await.take() {
       #[cfg(unix)]
-      if let Some(pid) = child.id() {
-        let _ = std::process::Command::new("kill")
-          .arg("-TERM")
-          .arg(pid.to_string())
-          .status();
+      if let Some(pid) = child.id()
+        && let Ok(raw_pid) = i32::try_from(pid)
+      {
+        unsafe extern "C" {
+          fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // SIGTERM is 15 on Linux, macOS, FreeBSD, OpenBSD, and NetBSD.
+        unsafe {
+          let _ = kill(raw_pid, 15);
+        }
       }
-      let waited = tokio::time::timeout(std::time::Duration::from_millis(800), child.wait()).await;
-      if waited.is_err() {
-        let _ = child.kill().await;
+      #[cfg(unix)]
+      {
+        let waited =
+          tokio::time::timeout(std::time::Duration::from_millis(1200), child.wait()).await;
+        if waited.is_err() {
+          let _ = child.kill().await;
+          let _ = child.wait().await;
+        }
+      }
+      #[cfg(not(unix))]
+      {
+        if child.try_wait().ok().flatten().is_none() {
+          let _ = child.kill().await;
+        }
         let _ = child.wait().await;
       }
     }

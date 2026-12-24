@@ -135,6 +135,8 @@ pub struct SocketServer {
   shutdown: Arc<Notify>,
   accept_task: Mutex<Option<JoinHandle<()>>>,
   local_addr: Mutex<Option<SocketAddr>>,
+  #[cfg(unix)]
+  cleanup_socket_path: Mutex<Option<std::path::PathBuf>>,
   active_count: Arc<AtomicU64>,
 }
 
@@ -158,6 +160,8 @@ impl SocketServer {
       shutdown: Arc::new(Notify::new()),
       accept_task: Mutex::new(None),
       local_addr: Mutex::new(None),
+      #[cfg(unix)]
+      cleanup_socket_path: Mutex::new(None),
       active_count: Arc::new(AtomicU64::new(0)),
     }
   }
@@ -272,13 +276,17 @@ impl SocketServer {
           if let Some(parent) = socket_path.parent() {
             let _ = std::fs::create_dir_all(parent);
           }
-          let _ = std::fs::remove_file(&socket_path);
+          crate::socket::address::remove_stale_unix_socket(&socket_path);
           let l = tokio::net::UnixListener::bind(&socket_path).map_err(|e| {
             PhiliaError::new(
               "BindError",
               format!("Unix bind {} failed: {e}", socket_path.display()),
             )
           })?;
+          *self
+            .cleanup_socket_path
+            .lock()
+            .expect("cleanup_socket_path poisoned") = Some(socket_path.clone());
           info!(path = %socket_path.display(), "unix filesystem socket server listening");
           l
         } else {
@@ -348,7 +356,7 @@ impl SocketServer {
             }
           }
           if explicit_fs {
-            let _ = std::fs::remove_file(&socket_path);
+            crate::socket::address::remove_stale_unix_socket(&socket_path);
           }
         });
         *self.accept_task.lock().expect("accept task poisoned") = Some(task);
@@ -360,13 +368,17 @@ impl SocketServer {
         if let Some(parent) = socket_path.parent() {
           let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::remove_file(&socket_path);
+        crate::socket::address::remove_stale_unix_socket(&socket_path);
         let listener = tokio::net::UnixListener::bind(&socket_path).map_err(|e| {
           PhiliaError::new(
             "BindError",
             format!("Unix bind {} failed: {e}", socket_path.display()),
           )
         })?;
+        *self
+          .cleanup_socket_path
+          .lock()
+          .expect("cleanup_socket_path poisoned") = Some(socket_path.clone());
         info!(path = %socket_path.display(), "unix socket server listening");
 
         let state = Arc::clone(&self.state);
@@ -407,7 +419,7 @@ impl SocketServer {
                 }
             }
           }
-          let _ = std::fs::remove_file(&socket_path);
+          crate::socket::address::remove_stale_unix_socket(&socket_path);
         });
         *self.accept_task.lock().expect("accept task poisoned") = Some(task);
         Ok(())
@@ -494,6 +506,17 @@ impl SocketServer {
     if let Some(task) = accept_task {
       task.abort();
       let _ = task.await;
+    }
+    #[cfg(unix)]
+    {
+      let cleanup = self
+        .cleanup_socket_path
+        .lock()
+        .expect("cleanup_socket_path poisoned")
+        .take();
+      if let Some(sock_path) = cleanup {
+        crate::socket::address::remove_stale_unix_socket(&sock_path);
+      }
     }
     let (handshaking, clients) = {
       let mut st = self.state.lock().expect("server state poisoned");

@@ -21,7 +21,7 @@ pub use plugin_host::{
   ScaffoldRustPluginOptions, build_plugin, create_plugin_project_instance,
   discover_workspace_plugins, executable_filename, find_workspace_plugin,
   generate_ts_host_bridge_js, is_valid_plugin_name, remove_project_instance,
-  remove_workspace_plugin, resolve_rust_plugin_binary, scaffold_rust_plugin,
+  remove_workspace_plugin, resolve_rust_plugin_binary, scaffold_rust_plugin, strip_ansi_escapes,
   write_validated_project_yaml,
 };
 pub use runtime::{

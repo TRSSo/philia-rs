@@ -1274,3 +1274,94 @@ async fn test_http_bearer_auth_base_path_and_null_get_requests() {
 
   server.stop().await;
 }
+
+#[test]
+fn test_cross_platform_windows_lexical_normalization_and_named_pipe_format() {
+  use philia_connect::socket::{
+    format_windows_named_pipe, normalize_lexical_path, normalize_windows_lexical_str,
+    strip_ipc_uri_prefix,
+  };
+  use std::path::Path;
+
+  // Drive letters, mixed `/` and `\`, `.` and `..`, and trailing slashes
+  assert_eq!(
+    normalize_windows_lexical_str(r"D:/work\Project/Impl\../App/Bot/Philia/"),
+    r"D:\work\Project\App\Bot\Philia"
+  );
+  assert_eq!(normalize_windows_lexical_str(r"c:\a\b\..\..\.."), r"c:\");
+  // UNC paths cannot pop above `\\server\share\`
+  assert_eq!(
+    normalize_windows_lexical_str(r"\\server\share\dir\..\Philia\"),
+    r"\\server\share\Philia"
+  );
+  assert_eq!(
+    normalize_windows_lexical_str(r"\\server\share\..\.."),
+    r"\\server\share\"
+  );
+
+  // Named pipe formatting matches Node.js `Path.join("\\?\pipe", Path.resolve(path))`
+  assert_eq!(
+    format_windows_named_pipe(r"D:/workspace/Project/Impl/NapCat/Philia/"),
+    r"\\?\pipe\D:\workspace\Project\Impl\NapCat\Philia"
+  );
+  assert_eq!(
+    format_windows_named_pipe(r"\\server\share\Project\Philia"),
+    r"\\?\pipe\server\share\Project\Philia"
+  );
+  assert_eq!(
+    format_windows_named_pipe(r"\\?\pipe\already-prefixed"),
+    r"\\?\pipe\already-prefixed"
+  );
+
+  // Relative `..` preservation when input is unrooted
+  assert_eq!(
+    normalize_lexical_path(Path::new("../Impl/Philia")),
+    Path::new("../Impl/Philia")
+  );
+  assert_eq!(
+    strip_ipc_uri_prefix("file:///tmp/philia%20test.sock"),
+    Path::new("/tmp/philia test.sock")
+  );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_filesystem_unix_socket_protects_regular_files_and_cleans_up_on_close() {
+  use std::path::PathBuf;
+
+  let short_id = &philia_util::new_ulid()[16..];
+  let regular_file = PathBuf::from(format!("/tmp/ph-reg-{short_id}"));
+  std::fs::write(&regular_file, b"do-not-delete").unwrap();
+
+  // Binding `unix://` over an existing regular file MUST fail rather than unlinking user data.
+  let guard_srv = SocketServer::from_defaults(HandleMap::new());
+  let bind_res = guard_srv
+    .listen(&format!("unix://{}", regular_file.display()))
+    .await;
+  assert!(bind_res.is_err());
+  assert_eq!(std::fs::read(&regular_file).unwrap(), b"do-not-delete");
+  let _ = std::fs::remove_file(&regular_file);
+
+  // Binding `unix://` creates a socket file, allows Linux abstract-to-filesystem fallback when client
+  // omits `unix://`, and deterministically removes the socket file when `close()` completes.
+  let sock_file = PathBuf::from(format!("/tmp/ph-fs-{short_id}.sock"));
+  let explicit_target = format!("unix://{}", sock_file.display());
+  let handle = HandleMap::new();
+  handle.set("ping", |_p, _ep| async move { Ok(json!("fs-fallback-ok")) });
+  let srv = SocketServer::from_defaults(handle);
+  srv.listen(&explicit_target).await.unwrap();
+  assert!(sock_file.exists());
+
+  let cli = SocketClient::from_defaults(HandleMap::new());
+  cli.connect(&sock_file.to_string_lossy()).await.unwrap();
+  assert_eq!(
+    cli.request_raw("ping", Value::Null).await.unwrap(),
+    json!("fs-fallback-ok")
+  );
+  cli.close().await;
+  srv.close().await;
+  assert!(
+    !sock_file.exists(),
+    "SocketServer::close() should deterministically unlink filesystem UDS"
+  );
+}

@@ -15,7 +15,7 @@ use philia_util::{PhiliaError, Result};
 
 use crate::runner::{
   load_project_from_config, resolve_config_path_arg, spawn_background_project,
-  stop_background_project,
+  stop_background_project, wait_shutdown_signal,
 };
 
 /// Abstraction over terminal input/output enabling both interactive terminal sessions
@@ -97,7 +97,15 @@ impl TuiIo for StdioTuiIo {
       };
       std::fs::write(&temp_path, current)
         .map_err(|e| PhiliaError::msg(format!("failed to prepare temp edit file: {e}")))?;
-      let status = std::process::Command::new(&editor).arg(&temp_path).status();
+      let parts: Vec<&str> = editor.split_whitespace().collect();
+      let status = if let Some((prog, extra_args)) = parts.split_first() {
+        std::process::Command::new(prog)
+          .args(extra_args)
+          .arg(&temp_path)
+          .status()
+      } else {
+        std::process::Command::new(&editor).arg(&temp_path).status()
+      };
       if let Ok(st) = status
         && st.success()
       {
@@ -1030,7 +1038,7 @@ impl<'a> PhiliaTui<'a> {
               proj.name
             ));
             tokio::select! {
-              _ = tokio::signal::ctrl_c() => {}
+              () = wait_shutdown_signal() => {}
               () = manager.wait_stopped() => {}
             }
             manager.stop().await?;
