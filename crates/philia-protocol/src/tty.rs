@@ -243,12 +243,12 @@ impl TtyMessageConverter {
                     .path
                     .as_deref()
                     .ok_or_else(|| PhiliaError::msg("file segment with data=path missing path"))?;
-                let src_path = raw_path.strip_prefix("file://").unwrap_or(raw_path);
+                let src_path = philia_util::file_uri_to_path(raw_path);
                 let dir = work_dir.join("data");
                 fs::create_dir_all(&dir)
                     .await
                     .map_err(|e| PhiliaError::msg(format!("failed to create data dir: {e}")))?;
-                let fallback_name = Path::new(src_path)
+                let fallback_name = src_path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("file");
@@ -258,7 +258,7 @@ impl TtyMessageConverter {
                     file.name.as_str()
                 };
                 let save_path = dir.join(format!("{}-{name}", new_ulid()));
-                fs::copy(src_path, &save_path)
+                fs::copy(&src_path, &save_path)
                     .await
                     .map_err(|e| PhiliaError::msg(format!("failed to copy media file: {e}")))?;
                 Ok(Some(save_path))
@@ -868,8 +868,9 @@ impl PhiliaApi for TtyApi {
             BASE64_STANDARD
                 .decode(b64)
                 .map_err(|e| PhiliaError::msg(format!("invalid base64 cache file: {e}")))?
-        } else if let Some(path) = file.strip_prefix("file://") {
-            fs::read(path).await.map_err(|e| {
+        } else if file.starts_with("file://") {
+            let path = philia_util::file_uri_to_path(file);
+            fs::read(&path).await.map_err(|e| {
                 PhiliaError::msg(format!("failed to read file:// cache source: {e}"))
             })?
         } else if Path::new(file).exists() {

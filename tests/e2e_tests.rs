@@ -162,22 +162,18 @@ async fn onebot_v11_impl_to_philia_rpc_to_onebot_v11_app_end_to_end() {
     upstream_task.abort();
 }
 
-#[tokio::test]
-async fn tty_over_socket_rpc_drives_plugin_host_and_oicq_client() {
+async fn run_tty_over_socket_rpc(server_bind_target: &str, explicit_client_target: Option<String>) {
     let tmp = std::env::temp_dir().join(format!("philia-rs-e2e-tty-{}", philia::util::new_ulid()));
     std::fs::create_dir_all(&tmp).unwrap();
 
     let tty = TtyImpl::new(Some(tmp.clone()));
     tty.start().await.unwrap();
 
-    let sock_path = tmp.join("tty.sock");
     let srv_cfg = PhiliaRpcConfig {
         name: "Philia".into(),
         rpc_type: PhiliaRpcType::Socket,
         role: PhiliaRpcRole::Server,
-        path: Some(PhiliaRpcPath::Single(
-            sock_path.to_string_lossy().into_owned(),
-        )),
+        path: Some(PhiliaRpcPath::Single(server_bind_target.to_string())),
         opts: None,
         logger: None,
         http: None,
@@ -188,6 +184,16 @@ async fn tty_over_socket_rpc_drives_plugin_host_and_oicq_client() {
         Arc::new(tty.api.event_router.clone()),
     );
     host.start().await.unwrap();
+    let client_target = match explicit_client_target {
+        Some(target) => target,
+        None => {
+            let addr = host
+                .local_socket_addr()
+                .await
+                .expect("bound TCP socket address");
+            format!("tcp://{addr}")
+        }
+    };
 
     let mut plugin_host = PluginAppHost::new(PluginAppConfig::new(
         "echo-app",
@@ -218,7 +224,7 @@ async fn tty_over_socket_rpc_drives_plugin_host_and_oicq_client() {
 
     let bubbled_keys: Arc<std::sync::Mutex<Vec<String>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
-    let cli_cfg = ConfigBuilder::philia_socket_client(&sock_path.to_string_lossy()).unwrap();
+    let cli_cfg = ConfigBuilder::philia_socket_client(&client_target).unwrap();
 
     let (done_tx, done_rx) = oneshot::channel::<()>();
     let done_slot = Arc::new(Mutex::new(Some(done_tx)));
@@ -302,6 +308,22 @@ async fn tty_over_socket_rpc_drives_plugin_host_and_oicq_client() {
     conn.close().await;
     host.stop().await;
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn tty_over_socket_rpc_drives_plugin_host_and_oicq_client() {
+    run_tty_over_socket_rpc("tcp://127.0.0.1:0", None).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tty_over_unix_socket_rpc_drives_plugin_host_and_oicq_client() {
+    // Keep path well below macOS 104-byte SUN_LEN limit regardless of $TMPDIR length.
+    let short_id = &philia::util::new_ulid()[16..];
+    let sock_path = std::path::PathBuf::from(format!("/tmp/ph-{short_id}.sock"));
+    let target = sock_path.to_string_lossy().into_owned();
+    run_tty_over_socket_rpc(&target, Some(target.clone())).await;
+    let _ = std::fs::remove_file(&sock_path);
 }
 
 #[test]

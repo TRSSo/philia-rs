@@ -88,3 +88,9 @@ serde_yaml_ng.workspace = true
 [dev-dependencies]
 futures-util.workspace = true
 tokio-tungstenite.workspace = true
+
+[profile.release]
+lto = true
+strip = true
+panic = "abort"
+codegen-units = 1

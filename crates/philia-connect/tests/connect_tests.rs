@@ -271,13 +271,35 @@ async fn test_handle_map_lifecycle_and_once_and_default() {
     );
 }
 
+async fn wait_until<F>(timeout: Duration, mut cond: F)
+where
+    F: FnMut() -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if cond() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "condition not met within {timeout:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 #[tokio::test]
 async fn test_handle_map_async_ack_threshold() {
     let map = HandleMap::new().with_async_threshold(Duration::from_millis(20));
     map.set_async_ack_time(Some(5.0));
-    map.set("slow", |_p, _ep| async move {
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        Ok(json!("done"))
+    let release = Arc::new(tokio::sync::Notify::new());
+    let release_handler = Arc::clone(&release);
+    map.set("slow", move |_p, _ep| {
+        let release_handler = Arc::clone(&release_handler);
+        async move {
+            release_handler.notified().await;
+            Ok(json!("done"))
+        }
     });
 
     struct Dummy;
@@ -297,9 +319,11 @@ async fn test_handle_map_async_ack_threshold() {
     let acks = Arc::new(std::sync::Mutex::new(Vec::new()));
     let acks_c = Arc::clone(&acks);
 
+    let release_on_ack = Arc::clone(&release);
     let frame = map
         .execute_frame("id1".into(), "slow".into(), None, ep, move |time| {
             acks_c.lock().unwrap().push(time);
+            release_on_ack.notify_one();
         })
         .await;
     assert_eq!(*acks.lock().unwrap(), vec![Some(5.0)]);
@@ -342,8 +366,10 @@ async fn test_reply_cache_ttl_and_session_reset() {
         Some(CacheState::Completed { .. })
     ));
 
-    tokio::time::sleep(Duration::from_millis(55)).await;
-    assert!(cache.begin_or_get("req-1").is_none());
+    wait_until(Duration::from_secs(2), || {
+        cache.begin_or_get("req-1").is_none()
+    })
+    .await;
 
     cache.reset_session();
     assert!(!cache.complete(epoch0, "req-1", resp));
@@ -531,8 +557,7 @@ async fn test_tcp_connection_limit_enforced() {
     let c1 = SocketClient::from_defaults(HandleMap::new());
     c1.connect(&format!("tcp://{addr}")).await.unwrap();
 
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    assert_eq!(server.client_count(), 1);
+    wait_until(Duration::from_secs(2), || server.client_count() == 1).await;
 
     let c2 = SocketClient::from_defaults(HandleMap::new());
     let res = c2.connect(&format!("tcp://{addr}")).await;
@@ -613,6 +638,8 @@ async fn test_tcp_retry_reuses_request_id_and_reply_cache() {
 async fn test_tcp_ack_wait_override_and_no_head_of_line_blocking() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let slow_received = Arc::new(tokio::sync::Notify::new());
+    let slow_received_srv = Arc::clone(&slow_received);
 
     let server_task = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -654,6 +681,7 @@ async fn test_tcp_ack_wait_override_and_no_head_of_line_blocking() {
         write_framed(&mut stream, &enc.encode(&ack).unwrap())
             .await
             .unwrap();
+        slow_received_srv.notify_one();
 
         // Because ACK released the in_flight slot, "fast" must arrive immediately!
         let fast_id = loop {
@@ -696,7 +724,7 @@ async fn test_tcp_ack_wait_override_and_no_head_of_line_blocking() {
 
     let c1 = Arc::clone(&client);
     let slow_task = tokio::spawn(async move { c1.request_raw("slow", Value::Null).await });
-    tokio::time::sleep(Duration::from_millis(15)).await;
+    slow_received.notified().await;
     let fast_res = client.request_raw("fast", Value::Null).await.unwrap();
     assert_eq!(fast_res, json!("fast-ok"));
 
@@ -760,9 +788,10 @@ async fn test_tcp_server_shutdown_closes_active_and_handshaking() {
 
     // Open a raw TCP socket that never sends handshake metadata.
     let _stuck = TcpStream::connect(addr).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert_eq!(server.handshaking_count(), 1);
-    assert_eq!(server.client_count(), 1);
+    wait_until(Duration::from_secs(2), || {
+        server.handshaking_count() == 1 && server.client_count() == 1
+    })
+    .await;
 
     tokio::time::timeout(Duration::from_secs(2), server.close())
         .await
@@ -954,11 +983,18 @@ async fn test_http_msgpack_and_gzip_and_zstd() {
 async fn test_http_async_202_polling_and_shared_inflight_and_ttl() {
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_c = Arc::clone(&calls);
+    let first_gate = Arc::new(tokio::sync::Notify::new());
+    let first_gate_handler = Arc::clone(&first_gate);
     let handle = HandleMap::new().with_async_threshold(Duration::from_millis(15));
     handle.set("job", move |params, _ep| {
         let count = calls_c.fetch_add(1, Ordering::SeqCst) + 1;
+        let gate = Arc::clone(&first_gate_handler);
         async move {
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            if count == 1 {
+                gate.notified().await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
             Ok(json!({ "count": count, "input": params }))
         }
     });
@@ -967,7 +1003,7 @@ async fn test_http_async_202_polling_and_shared_inflight_and_ttl() {
     let addr = server.start("127.0.0.1:0").await.unwrap();
     let base = format!("http://{addr}");
 
-    // First verify raw 202 Accepted is returned for ?id=...&async
+    // First verify raw 202 Accepted is returned for ?id=...&async while handler waits on gate.
     let raw = reqwest::Client::new();
     let first = raw
         .post(format!("{base}/job?id=shared-1&async"))
@@ -978,12 +1014,20 @@ async fn test_http_async_202_polling_and_shared_inflight_and_ttl() {
         .unwrap();
     assert_eq!(first.status(), 202);
 
-    // Concurrent client with the same id shares the in-flight execution and gets 200.
-    let client = HttpRpcClient::new(&base).with_async_polling(true, Duration::from_millis(20));
+    // Release gate after polling starts so concurrent client observes in-flight -> 200 completion.
+    let release_task = tokio::spawn({
+        let gate = Arc::clone(&first_gate);
+        async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            gate.notify_waiters();
+        }
+    });
+    let client = HttpRpcClient::new(&base).with_async_polling(true, Duration::from_millis(15));
     let res = client
         .call_with_id("job", json!("task"), "shared-1")
         .await
         .unwrap();
+    release_task.await.unwrap();
     assert_eq!(res, json!({ "count": 1, "input": "task" }));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
@@ -996,7 +1040,7 @@ async fn test_http_async_202_polling_and_shared_inflight_and_ttl() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     // After idle TTL expires, same ID re-executes.
-    tokio::time::sleep(Duration::from_millis(160)).await;
+    tokio::time::sleep(Duration::from_millis(220)).await;
     let fresh = client
         .call_with_id("job", json!("task"), "shared-1")
         .await

@@ -1175,7 +1175,7 @@ async fn tty_converter_saves_binary_base64_path_file_uri_id_and_url() {
         )),
         MessageSegment::File(FileSegment::from_path(
             "uri.txt",
-            format!("file://{}", src_file.to_string_lossy()),
+            philia_util::path_to_file_uri(&src_file).unwrap(),
         )),
         MessageSegment::Image(FileSegment::from_id("from-id.png", cache_id)),
         MessageSegment::Video(FileSegment::from_url(
@@ -1415,6 +1415,8 @@ async fn tty_impl_dispatches_input_and_captures_reply() {
     let api_for_cb = Arc::clone(&tty.api);
     let received: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let received_cb = Arc::clone(&received);
+    let reply_done = Arc::new(tokio::sync::Notify::new());
+    let reply_done_cb = Arc::clone(&reply_done);
 
     let endpoint = Arc::new(RecordingEndpoint {
         id: "client_1".to_string(),
@@ -1425,6 +1427,7 @@ async fn tty_impl_dispatches_input_and_captures_reply() {
             let summary = event_val["summary"].as_str().unwrap_or("").to_string();
             received_cb.lock().unwrap().push((handle, summary.clone()));
             let api = Arc::clone(&api_for_cb);
+            let done = Arc::clone(&reply_done_cb);
             tokio::spawn(async move {
                 let _ = api
                     .send_msg(
@@ -1433,6 +1436,7 @@ async fn tty_impl_dispatches_input_and_captures_reply() {
                         vec![MessageSegment::text(format!("reply:{summary}"))],
                     )
                     .await;
+                done.notify_one();
             });
             Ok(json!({ "ok": true }))
         })),
@@ -1452,7 +1456,9 @@ async fn tty_impl_dispatches_input_and_captures_reply() {
     let incoming = tty.dispatch_input("user", "ping").await.unwrap();
     assert_eq!(incoming.summary.as_deref(), Some("ping"));
 
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), reply_done.notified())
+        .await
+        .expect("reply task completed");
 
     let got = received.lock().unwrap().clone();
     assert_eq!(got, vec![("onMsg".to_string(), "ping".to_string())]);
@@ -1496,7 +1502,7 @@ async fn tty_api_upload_cache_file_supports_path_file_uri_and_raw_text() {
     );
 
     let id_uri = api
-        .upload_cache_file(&format!("file://{}", src.to_string_lossy()))
+        .upload_cache_file(&philia_util::path_to_file_uri(&src).unwrap())
         .await
         .unwrap();
     let seg_uri = api.get_file(&id_uri).await.unwrap();

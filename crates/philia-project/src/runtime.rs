@@ -145,9 +145,15 @@ impl PhiliaRpcHost {
                 };
                 let mut connected: Vec<Arc<SocketClient>> = Vec::new();
                 for raw in paths {
-                    let target = raw.strip_prefix("file://").unwrap_or(&raw);
+                    let target = if raw.starts_with("file://") {
+                        philia_util::file_uri_to_path(&raw)
+                            .to_string_lossy()
+                            .into_owned()
+                    } else {
+                        raw
+                    };
                     let cli = SocketClient::from_defaults(self.handle.clone());
-                    if let Err(e) = cli.connect(target).await {
+                    if let Err(e) = cli.connect(&target).await {
                         for c in connected {
                             c.close().await;
                         }
@@ -251,9 +257,15 @@ impl PhiliaRpcClientConn {
                     Some(PhiliaRpcPath::Single(s)) => s.clone(),
                     _ => return Err(PhiliaError::msg("missing Socket client target")),
                 };
-                let target = first.strip_prefix("file://").unwrap_or(&first);
+                let target = if first.starts_with("file://") {
+                    philia_util::file_uri_to_path(&first)
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    first
+                };
                 let cli = SocketClient::from_defaults(handle);
-                cli.connect(target).await?;
+                cli.connect(&target).await?;
                 let api = Arc::new(RpcApiClient::new(Arc::clone(&cli)));
                 let ep: Arc<dyn RpcEndpoint> = Arc::clone(&cli) as Arc<dyn RpcEndpoint>;
                 Ok(Self {

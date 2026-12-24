@@ -24,8 +24,8 @@ pub fn parse_file_value(file: &str, name_override: Option<&str>) -> FileSegment 
     } else if file.starts_with("http://") || file.starts_with("https://") {
         FileSegment::from_url(default_name, file)
     } else if is_path_like(file) {
-        let cleaned = file.strip_prefix("file://").unwrap_or(file);
-        FileSegment::from_path(default_name, cleaned)
+        let cleaned = philia_util::file_uri_to_path(file);
+        FileSegment::from_path(default_name, cleaned.to_string_lossy().as_ref())
     } else {
         FileSegment::from_id(default_name, file)
     }

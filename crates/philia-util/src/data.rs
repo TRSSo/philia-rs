@@ -56,14 +56,7 @@ pub async fn to_bytes(source: &str) -> Result<Vec<u8>> {
         return Ok(bytes.to_vec());
     }
 
-    let file_path = if source.starts_with("file://") {
-        url::Url::parse(source)
-            .ok()
-            .and_then(|u| u.to_file_path().ok())
-            .unwrap_or_else(|| PathBuf::from(source.trim_start_matches("file://")))
-    } else {
-        PathBuf::from(source)
-    };
+    let file_path = file_uri_to_path(source);
 
     tokio::fs::read(&file_path).await.map_err(|e| {
         PhiliaError::new(
@@ -197,6 +190,46 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
     let y = if m <= 2 { y + 1 } else { y };
     (y, m as u32, d as u32)
+}
+
+/// Converts a `file://` URI (RFC 8089 `file:///C:/...`, `file://localhost/...`,
+/// percent-encoded paths, or informal `file://C:\...` / `file:///tmp/...`) or a
+/// plain filesystem path string into a [`PathBuf`].
+pub fn file_uri_to_path(uri_or_path: &str) -> PathBuf {
+    let Some(rest) = uri_or_path.strip_prefix("file://") else {
+        return PathBuf::from(uri_or_path);
+    };
+
+    if let Ok(url) = url::Url::parse(uri_or_path)
+        && let Ok(path) = url.to_file_path()
+    {
+        return path;
+    }
+
+    #[cfg(windows)]
+    {
+        let rest = if let Some(stripped) = rest.strip_prefix('/') {
+            let b = stripped.as_bytes();
+            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                stripped
+            } else {
+                rest
+            }
+        } else {
+            rest
+        };
+        PathBuf::from(rest)
+    }
+
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(rest)
+    }
+}
+
+/// Converts an absolute filesystem [`Path`] into an RFC 8089 `file://` URI string.
+pub fn path_to_file_uri(path: &Path) -> Option<String> {
+    url::Url::from_file_path(path).ok().map(|u| u.into())
 }
 
 /// Resolves a project subdirectory path `<root>/Project/<kind>`.
