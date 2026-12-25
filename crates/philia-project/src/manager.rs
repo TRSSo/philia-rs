@@ -463,6 +463,10 @@ impl ManagerRpcDispatcher {
         let dto = self.manager.metrics.get();
         serde_json::to_value(dto).map_err(|e| PhiliaError::msg(e.to_string()))
       }
+      "listConnections" => {
+        let dto = self.manager.metrics.list_connections();
+        serde_json::to_value(dto).map_err(|e| PhiliaError::msg(e.to_string()))
+      }
       "followPackets" => {
         let ep = endpoint.ok_or_else(|| {
           PhiliaError::new(

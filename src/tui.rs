@@ -7,16 +7,16 @@ use philia_project::{
   ConfigBuilder, DiscoveredPlugin, LoggerLevel, ManagerClient, OneBotv11ServerConfig,
   OneBotv11ServerType, PhiliaRpcConfig, PhiliaRpcPath, PhiliaRpcRole, PhiliaRpcType, ProjectKind,
   ScaffoldRustPluginOptions, ScannedProject, ServerPath, build_plugin,
-  create_plugin_project_instance, discover_workspace_plugins, remove_project_instance,
+  create_plugin_project_instance, create_plugin_project_with_schema_extra,
+  discover_workspace_plugins, plugin_schema_requires_philia, remove_project_instance,
   remove_workspace_plugin, resolve_project_config_file, scaffold_rust_plugin, scan_projects,
   scan_socket_server_projects, write_validated_project_yaml,
 };
 use philia_util::{PhiliaError, Result};
 
 use crate::runner::{
-  LaunchWebUiOptions, launch_webui_console, load_project_from_config, resolve_config_path_arg,
-  resolve_webui_entrypoint, spawn_background_project, stop_background_project,
-  wait_shutdown_signal,
+  load_project_from_config, resolve_config_path_arg, spawn_background_project,
+  stop_background_project, wait_shutdown_signal,
 };
 
 /// Abstraction over terminal input/output enabling both interactive terminal sessions
@@ -349,9 +349,7 @@ impl<'a> PhiliaTui<'a> {
       self
         .io
         .println("  [c]   Create project         | [n]   Scaffold new Rust plugin");
-      self
-        .io
-        .println("  [b]   Build workspace plugin | [w]   Launch WebUI console");
+      self.io.println("  [b]   Build workspace plugin");
       self.io.println("  [q]   Exit");
 
       let choice = self.io.prompt("Select option", Some("q"))?;
@@ -369,10 +367,6 @@ impl<'a> PhiliaTui<'a> {
         }
       } else if lower == "b" || lower == "build" {
         if let Err(err) = self.build_plugin_wizard(&plugins).await {
-          self.io.println(&format!("Error: {err}"));
-        }
-      } else if lower == "w" || lower == "webui" {
-        if let Err(err) = self.launch_webui_wizard().await {
           self.io.println(&format!("Error: {err}"));
         }
       } else if let Some(p_num) = lower
@@ -401,29 +395,6 @@ impl<'a> PhiliaTui<'a> {
       }
     }
     Ok(())
-  }
-
-  async fn launch_webui_wizard(&self) -> Result<()> {
-    if resolve_webui_entrypoint(&self.workspace_root).is_none() {
-      self.io.println(&format!(
-        "Philia-WebUI is not installed under {}/plugin/Philia-WebUI. Install with: git clone -b lib https://github.com/TRSSo/Philia-WebUI.git plugin/Philia-WebUI",
-        self.workspace_root.display()
-      ));
-      return Ok(());
-    }
-    let host = self.io.prompt("WebUI bind host", Some("127.0.0.1"))?;
-    let port_str = self.io.prompt("WebUI bind port", Some("2538"))?;
-    let port: u16 = port_str
-      .parse()
-      .map_err(|_| PhiliaError::new("TypeError", "port must be an integer between 1 and 65535"))?;
-    launch_webui_console(&LaunchWebUiOptions {
-      root: self.workspace_root.clone(),
-      host,
-      port,
-      token: None,
-      print_only: false,
-    })
-    .await
   }
 
   fn project_badge(&self, proj: &ScannedProject, plugins: &[DiscoveredPlugin]) -> String {
@@ -700,9 +671,20 @@ impl<'a> PhiliaTui<'a> {
         let inst_name = self
           .io
           .prompt("Project instance name", Some(&pl.dir_name))?;
-        let philia = self.prompt_philia_rpc_config(kind)?;
-        let target_dir =
-          create_plugin_project_instance(&project_root, pl, &inst_name, kind, philia)?;
+        let extra = self.prompt_plugin_schema_extra_fields(pl)?;
+        let philia = if plugin_schema_requires_philia(pl) {
+          Some(self.prompt_philia_rpc_config(kind)?)
+        } else {
+          None
+        };
+        let target_dir = create_plugin_project_with_schema_extra(
+          &project_root,
+          pl,
+          &inst_name,
+          kind,
+          philia,
+          extra,
+        )?;
         self.io.println(&format!(
           "Created [{}] plugin project '{}' at {}",
           pl.runtime.badge(),
@@ -712,6 +694,106 @@ impl<'a> PhiliaTui<'a> {
       }
     }
     Ok(())
+  }
+
+  fn prompt_plugin_schema_extra_fields(
+    &self,
+    pl: &DiscoveredPlugin,
+  ) -> Result<std::collections::BTreeMap<String, serde_json::Value>> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(ref schema) = pl.config_schema else {
+      return Ok(out);
+    };
+    let Some(props) = schema
+      .get("properties")
+      .and_then(serde_json::Value::as_object)
+    else {
+      return Ok(out);
+    };
+
+    let mut ordered: Vec<(&String, &serde_json::Value, i64)> = props
+      .iter()
+      .filter(|(k, _)| {
+        !matches!(
+          k.as_str(),
+          "id" | "name" | "plugin" | "philia" | "logger" | "manager"
+        )
+      })
+      .map(|(k, v)| {
+        let ord = v
+          .get("x-philia")
+          .and_then(|x| x.get("order"))
+          .and_then(serde_json::Value::as_i64)
+          .unwrap_or(100);
+        (k, v, ord)
+      })
+      .collect();
+    ordered.sort_by_key(|(k, _, ord)| (*ord, (*k).clone()));
+
+    for (key, prop, _) in ordered {
+      let x = prop.get("x-philia");
+      let skip = x
+        .and_then(|m| m.get("skipInWizard"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        || x
+          .and_then(|m| m.get("widget"))
+          .and_then(serde_json::Value::as_str)
+          == Some("hidden");
+      if skip {
+        if let Some(def_val) = prop.get("default") {
+          out.insert(key.clone(), def_val.clone());
+        }
+        continue;
+      }
+
+      let label = x
+        .and_then(|m| m.get("title"))
+        .or_else(|| prop.get("title"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(key.as_str());
+      let omit_if_empty = x
+        .and_then(|m| m.get("omitIfEmpty"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+      let field_type = prop
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("string");
+      let default_str = prop.get("default").map(|v| match v {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+      });
+
+      let raw = self.io.prompt(label, default_str.as_deref())?;
+      let trimmed = raw.trim();
+      if trimmed.is_empty() && omit_if_empty {
+        continue;
+      }
+      let val = match field_type {
+        "integer" => serde_json::Value::Number(
+          trimmed
+            .parse::<i64>()
+            .map_err(|_| PhiliaError::new("TypeError", format!("'{key}' must be an integer")))?
+            .into(),
+        ),
+        "number" => {
+          let f = trimmed
+            .parse::<f64>()
+            .map_err(|_| PhiliaError::new("TypeError", format!("'{key}' must be a number")))?;
+          serde_json::Number::from_f64(f)
+            .map(serde_json::Value::Number)
+            .unwrap_or_else(|| serde_json::Value::String(trimmed.to_string()))
+        }
+        "boolean" => serde_json::Value::Bool(matches!(
+          trimmed.to_ascii_lowercase().as_str(),
+          "true" | "1" | "y" | "yes"
+        )),
+        _ => serde_json::Value::String(trimmed.to_string()),
+      };
+      out.insert(key.clone(), val);
+    }
+    Ok(out)
   }
 
   fn prompt_philia_rpc_config(&self, kind: ProjectKind) -> Result<PhiliaRpcConfig> {
@@ -1225,4 +1307,127 @@ pub fn summarize_rpc_role_and_type(cfg: &PhiliaRpcConfig) -> (&'static str, &'st
     PhiliaRpcRole::Client => "Client",
   };
   (t, r)
+}
+
+#[cfg(test)]
+mod v3_tui_and_webui_tests {
+  use super::*;
+  use crate::runner::resolve_webui_entrypoint;
+
+  #[tokio::test]
+  async fn tui_main_menu_omits_webui_launch_prompt_and_creates_schema_only_webui_config() {
+    let tmp_dir =
+      std::env::temp_dir().join(format!("philia-rs-v3-test-{}", philia_util::new_ulid()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let plugin_dir = tmp_dir.join("plugin").join("Philia-WebUI");
+    std::fs::create_dir_all(plugin_dir.join("lib")).unwrap();
+    std::fs::write(
+      plugin_dir.join("package.json"),
+      r#"{"name":"philia-webui","version":"0.1.0","type":"module"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+      plugin_dir.join("lib").join("app.js"),
+      "export class Project {}",
+    )
+    .unwrap();
+    std::fs::write(
+      plugin_dir.join("lib").join("bin.js"),
+      "#!/usr/bin/env node
+",
+    )
+    .unwrap();
+    std::fs::write(
+      plugin_dir.join("philia.yml"),
+      r#"name: Philia-WebUI
+runtime: typescript
+type: app
+desc: Philia management console
+schema:
+  $schema: https://json-schema.org/draft/2020-12/schema
+  type: object
+  required: [id, name, host, port]
+  properties:
+    id:
+      type: string
+      x-philia:
+        autoGenerate: ulid
+        widget: hidden
+    name:
+      type: string
+      default: Philia-WebUI
+      x-philia:
+        skipInWizard: true
+    host:
+      type: string
+      default: 127.0.0.1
+      title: WebUI bind host
+      x-philia:
+        order: 10
+    port:
+      type: integer
+      default: 2530
+      title: WebUI bind port
+      x-philia:
+        order: 11
+    access_token:
+      type: string
+      title: Access Token
+      x-philia:
+        omitIfEmpty: true
+        order: 12
+"#,
+    )
+    .unwrap();
+
+    // Verify CLI entrypoint prefers lib/bin.js
+    let resolved_bin = resolve_webui_entrypoint(&tmp_dir).expect("should resolve lib/bin.js");
+    assert!(resolved_bin.ends_with("lib/bin.js"));
+
+    // Scripted TUI:
+    // 1. "c" -> Create project
+    // 2. "app" -> ProjectKind::App
+    // 3. "2" -> Select [TS] Philia-WebUI (1 is built-in OneBotv11, 2 is Philia-WebUI)
+    // 4. "webui-main" -> instance name
+    // 5. "0.0.0.0" -> host
+    // 6. "2538" -> port
+    // 7. "" -> empty access_token (omitIfEmpty)
+    // 8. "q" -> exit
+    let io = ScriptedTuiIo::new(["c", "app", "2", "webui-main", "0.0.0.0", "2538", "", "q"]);
+    let app = PhiliaTui::new(&tmp_dir, &io);
+    app.run().await.unwrap();
+
+    let output = io.output_text();
+    assert!(
+      !output.contains("Launch WebUI console"),
+      "TUI main screen should not show Launch WebUI console prompt"
+    );
+
+    let cfg_path = tmp_dir
+      .join("Project")
+      .join("App")
+      .join("webui-main")
+      .join("config.yml");
+    assert!(cfg_path.is_file(), "config.yml should be created");
+    let raw = std::fs::read_to_string(&cfg_path).unwrap();
+    let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(&raw).unwrap();
+    assert_eq!(
+      doc.get("plugin").and_then(|v| v.as_str()),
+      Some("Philia-WebUI")
+    );
+    assert_eq!(doc.get("host").and_then(|v| v.as_str()), Some("0.0.0.0"));
+    assert_eq!(doc.get("port").and_then(|v| v.as_i64()), Some(2538));
+    assert!(
+      doc.get("access_token").is_none(),
+      "empty omitIfEmpty token omitted"
+    );
+    assert!(
+      doc.get("philia").is_none(),
+      "service plugin omits dummy philia RPC block"
+    );
+
+    // Also verify write_validated_project_yaml accepts updating this config!
+    write_validated_project_yaml(cfg_path.parent().unwrap(), &raw).unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+  }
 }

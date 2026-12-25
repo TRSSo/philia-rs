@@ -18,7 +18,8 @@ pub use config::{
 pub use logger::{LoggerEvent, LoggerManager};
 pub use manager::{ManagedProject, ManagerClient, ManagerRpcDispatcher, ProjectManager};
 pub use metrics::{
-  DataPlaneMetrics, MetricsManager, ProcessMetricsDto, RpcPacketEventDto, format_packet_preview,
+  DataPlaneConnectionSnapshotDto, DataPlaneMetrics, DataPlanePeerDto, MetricsManager,
+  ProcessMetricsDto, RpcPacketEventDto, format_packet_preview,
 };
 pub use notice::{
   NoticeHandler, NoticeItem, NoticeKind, NoticeManager, NoticePatch, NoticePayload, NoticePriority,
@@ -27,9 +28,10 @@ pub use notice::{
 pub use plugin_host::{
   DiscoveredPlugin, ExternalPluginProject, PluginBuildStatus, PluginProjectConfig, PluginRuntime,
   ScaffoldRustPluginOptions, build_plugin, create_plugin_project_instance,
-  discover_workspace_plugins, executable_filename, find_workspace_plugin,
-  generate_ts_host_bridge_js, is_valid_plugin_name, remove_project_instance,
-  remove_workspace_plugin, resolve_rust_plugin_binary, scaffold_rust_plugin, strip_ansi_escapes,
+  create_plugin_project_with_schema_extra, discover_workspace_plugins, executable_filename,
+  find_workspace_plugin, generate_ts_host_bridge_js, is_valid_plugin_name,
+  plugin_schema_requires_philia, remove_project_instance, remove_workspace_plugin,
+  resolve_rust_plugin_binary, scaffold_rust_plugin, strip_ansi_escapes,
   write_validated_project_yaml,
 };
 pub use runtime::{
