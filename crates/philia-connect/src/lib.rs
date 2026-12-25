@@ -17,8 +17,8 @@ pub use handle::{
 };
 pub use http::{HttpRpcClient, HttpRpcServer};
 pub use protocol::{
-  ConnectOptions, ErrorData, Frame, LifecycleCallback, MetaInfo, PROTOCOL_VERSION, STATUS_ASYNC,
-  STATUS_ERROR, STATUS_REQUEST, STATUS_RESPONSE, TimeoutConfig,
+  ConnectOptions, ErrorData, Frame, FrameDirection, FrameObserver, LifecycleCallback, MetaInfo,
+  PROTOCOL_VERSION, STATUS_ASYNC, STATUS_ERROR, STATUS_REQUEST, STATUS_RESPONSE, TimeoutConfig,
 };
 pub use socket::{FrameDecoder, SocketClient, SocketServer, parse_tcp_address, resolve_ipc_path};
 pub use websocket::{WsClient, WsServer};

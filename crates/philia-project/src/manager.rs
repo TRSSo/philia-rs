@@ -15,7 +15,10 @@ use crate::config::{
   LoggerLevel, ManagerConfig, PhiliaRpcPath, PhiliaRpcRole, PhiliaRpcType, parse_host_port_addr,
   resolve_local_socket_target,
 };
+use philia_plugin::SubPluginInfo;
+
 use crate::logger::{LoggerEvent, LoggerManager};
+use crate::metrics::{DataPlaneMetrics, MetricsManager, ProcessMetricsDto};
 use crate::notice::{NoticeItem, NoticeManager};
 
 #[async_trait]
@@ -24,6 +27,30 @@ pub trait ManagedProject: Send + Sync {
   fn verify_config(&self) -> Result<()>;
   async fn start(&self) -> Result<()>;
   async fn stop(&self) -> Result<()>;
+
+  fn data_plane_metrics(&self) -> Option<Arc<DataPlaneMetrics>> {
+    None
+  }
+
+  async fn list_sub_plugins(&self) -> Vec<SubPluginInfo> {
+    Vec::new()
+  }
+
+  async fn set_sub_plugin_enabled(
+    &self,
+    _target: &str,
+    _enabled: bool,
+  ) -> Result<Vec<SubPluginInfo>> {
+    Err(PhiliaError::msg(
+      "current project does not support sub-plugin management",
+    ))
+  }
+
+  async fn reload_sub_plugins(&self) -> Result<Vec<SubPluginInfo>> {
+    Err(PhiliaError::msg(
+      "compiled Rust binary sub-plugins cannot be hot-reloaded without rebuilding the plugin",
+    ))
+  }
 }
 
 struct ManagerRpcHost {
@@ -51,6 +78,7 @@ pub struct ProjectManager {
   pub config: ManagerConfig,
   pub notice: Arc<NoticeManager>,
   pub logger_manager: Arc<LoggerManager>,
+  pub metrics: Arc<MetricsManager>,
   self_weak: Weak<Self>,
   base_dir: Option<PathBuf>,
   running: Mutex<bool>,
@@ -82,11 +110,13 @@ impl ProjectManager {
     project.verify_config()?;
     let logger_manager = LoggerManager::new(config.logger.max_lines);
     let notice = NoticeManager::new();
+    let metrics = MetricsManager::new(project.data_plane_metrics());
     Ok(Arc::new_cyclic(|weak| Self {
       project,
       config,
       notice,
       logger_manager,
+      metrics,
       self_weak: weak.clone(),
       base_dir,
       running: Mutex::new(false),
@@ -381,7 +411,16 @@ impl ManagerRpcDispatcher {
           .get("data")
           .and_then(Value::as_str)
           .map(ToString::to_string);
-        let result = self.manager.notice.handle(id, data, &client_id).await?;
+        let revision = params
+          .get("revision")
+          .and_then(Value::as_u64)
+          .map(|r| r as u32);
+        let action = params.get("action").and_then(Value::as_str);
+        let result = self
+          .manager
+          .notice
+          .handle_v2(id, data, revision, action, &client_id)
+          .await?;
         Ok(serde_json::to_value(result).unwrap_or(Value::Null))
       }
       "getLog" => {
@@ -419,6 +458,63 @@ impl ManagerRpcDispatcher {
           self.manager.logger_manager.unfollow(&client_id).await;
         }
         Ok(Value::Null)
+      }
+      "getMetrics" => {
+        let dto = self.manager.metrics.get();
+        serde_json::to_value(dto).map_err(|e| PhiliaError::msg(e.to_string()))
+      }
+      "followPackets" => {
+        let ep = endpoint.ok_or_else(|| {
+          PhiliaError::new(
+            "TypeError",
+            "followPackets requires an active client endpoint",
+          )
+        })?;
+        let handle = params
+          .get("handle")
+          .and_then(Value::as_str)
+          .unwrap_or("receivePacket");
+        let include_hb = params
+          .get("includeHeartbeat")
+          .and_then(Value::as_bool)
+          .unwrap_or(false);
+        self.manager.metrics.follow(handle, include_hb, ep).await;
+        Ok(Value::Null)
+      }
+      "unfollowPackets" => {
+        if !client_id.is_empty() {
+          self.manager.metrics.unfollow(&client_id).await;
+        }
+        Ok(Value::Null)
+      }
+      "listSubPlugins" => {
+        let list = self.manager.project.list_sub_plugins().await;
+        serde_json::to_value(list).map_err(|e| PhiliaError::msg(e.to_string()))
+      }
+      "setSubPluginEnabled" => {
+        let target = params
+          .get("id")
+          .and_then(Value::as_str)
+          .or_else(|| params.get("name").and_then(Value::as_str))
+          .ok_or_else(|| {
+            PhiliaError::new("TypeError", "setSubPluginEnabled requires id or name")
+          })?;
+        let enabled = params
+          .get("enabled")
+          .and_then(Value::as_bool)
+          .ok_or_else(|| {
+            PhiliaError::new("TypeError", "setSubPluginEnabled requires boolean enabled")
+          })?;
+        let list = self
+          .manager
+          .project
+          .set_sub_plugin_enabled(target, enabled)
+          .await?;
+        serde_json::to_value(list).map_err(|e| PhiliaError::msg(e.to_string()))
+      }
+      "reloadSubPlugins" => {
+        let list = self.manager.project.reload_sub_plugins().await?;
+        serde_json::to_value(list).map_err(|e| PhiliaError::msg(e.to_string()))
       }
       other => Err(PhiliaError::msg(format!("unknown manager method: {other}"))),
     }
@@ -535,6 +631,64 @@ impl ManagerClient {
   pub async fn unfollow_log(&self) -> Result<()> {
     let _ = self.client.request_raw("unfollowLog", Value::Null).await?;
     Ok(())
+  }
+
+  pub async fn get_metrics(&self) -> Result<ProcessMetricsDto> {
+    let val = self.client.request_raw("getMetrics", Value::Null).await?;
+    serde_json::from_value(val).map_err(|e| PhiliaError::msg(format!("invalid getMetrics: {e}")))
+  }
+
+  pub async fn follow_packets(&self, handle_name: &str, include_heartbeat: bool) -> Result<()> {
+    let _ = self
+      .client
+      .request_raw(
+        "followPackets",
+        json!({ "handle": handle_name, "includeHeartbeat": include_heartbeat }),
+      )
+      .await?;
+    Ok(())
+  }
+
+  pub async fn unfollow_packets(&self) -> Result<()> {
+    let _ = self
+      .client
+      .request_raw("unfollowPackets", Value::Null)
+      .await?;
+    Ok(())
+  }
+
+  pub async fn list_sub_plugins(&self) -> Result<Vec<SubPluginInfo>> {
+    let val = self
+      .client
+      .request_raw("listSubPlugins", Value::Null)
+      .await?;
+    serde_json::from_value(val)
+      .map_err(|e| PhiliaError::msg(format!("invalid listSubPlugins: {e}")))
+  }
+
+  pub async fn set_sub_plugin_enabled(
+    &self,
+    target: &str,
+    enabled: bool,
+  ) -> Result<Vec<SubPluginInfo>> {
+    let val = self
+      .client
+      .request_raw(
+        "setSubPluginEnabled",
+        json!({ "id": target, "name": target, "enabled": enabled }),
+      )
+      .await?;
+    serde_json::from_value(val)
+      .map_err(|e| PhiliaError::msg(format!("invalid setSubPluginEnabled: {e}")))
+  }
+
+  pub async fn reload_sub_plugins(&self) -> Result<Vec<SubPluginInfo>> {
+    let val = self
+      .client
+      .request_raw("reloadSubPlugins", Value::Null)
+      .await?;
+    serde_json::from_value(val)
+      .map_err(|e| PhiliaError::msg(format!("invalid reloadSubPlugins: {e}")))
   }
 
   pub async fn close(&self) {

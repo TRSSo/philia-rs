@@ -91,6 +91,8 @@ pub struct DiscoveredPlugin {
   pub entry_path: Option<PathBuf>,
   /// Optional default CLI arguments from `[package.metadata.philia]`.
   pub default_args: Vec<String>,
+  /// Optional declarative JSON Schema Draft 2020-12 + x-philia loaded from `philia.yml`.
+  pub config_schema: Option<Value>,
   pub build_status: PluginBuildStatus,
 }
 
@@ -351,6 +353,30 @@ fn parse_roles_str(role: Option<&str>) -> Vec<ProjectKind> {
   }
 }
 
+fn load_manifest_schema(dir: &Path) -> Option<Value> {
+  for name in ["philia.yml", "philia.yaml"] {
+    let p = dir.join(name);
+    if p.is_file()
+      && let Ok(raw) = std::fs::read_to_string(&p)
+      && let Ok(yml) = serde_yaml_ng::from_str::<serde_json::Value>(&raw)
+      && let Some(schema_entry) = yml.get("schema")
+    {
+      if schema_entry.is_object() {
+        return Some(schema_entry.clone());
+      }
+      if let Some(rel) = schema_entry.as_str() {
+        let sf = dir.join(rel);
+        if let Ok(s_raw) = std::fs::read_to_string(&sf)
+          && let Ok(parsed) = serde_json::from_str::<Value>(&s_raw)
+        {
+          return Some(parsed);
+        }
+      }
+    }
+  }
+  None
+}
+
 fn inspect_rust_plugin_dir(
   dir: &Path,
   dir_name: &str,
@@ -436,6 +462,7 @@ fn inspect_rust_plugin_dir(
     bin_name: Some(bin_name),
     entry_path,
     default_args: yml_args.unwrap_or(meta.philia_args),
+    config_schema: load_manifest_schema(dir),
     build_status,
   })
 }
@@ -527,6 +554,7 @@ fn inspect_ts_plugin_dir(
     bin_name: None,
     entry_path,
     default_args: Vec::new(),
+    config_schema: load_manifest_schema(dir),
     build_status,
   })
 }

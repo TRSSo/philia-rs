@@ -1,9 +1,11 @@
 pub mod config;
 pub mod logger;
 pub mod manager;
+pub mod metrics;
 pub mod notice;
 pub mod plugin_host;
 pub mod runtime;
+pub mod schema;
 
 pub use config::{
   ConfigBuilder, HttpConfig, LoggerConfig, LoggerLevel, ManagerConfig, ManagerLoggerConfig,
@@ -15,7 +17,13 @@ pub use config::{
 };
 pub use logger::{LoggerEvent, LoggerManager};
 pub use manager::{ManagedProject, ManagerClient, ManagerRpcDispatcher, ProjectManager};
-pub use notice::{NoticeHandler, NoticeItem, NoticeManager};
+pub use metrics::{
+  DataPlaneMetrics, MetricsManager, ProcessMetricsDto, RpcPacketEventDto, format_packet_preview,
+};
+pub use notice::{
+  NoticeHandler, NoticeItem, NoticeKind, NoticeManager, NoticePatch, NoticePayload, NoticePriority,
+  NoticeSelectOption, NoticeState, PublishNoticeOptions,
+};
 pub use plugin_host::{
   DiscoveredPlugin, ExternalPluginProject, PluginBuildStatus, PluginProjectConfig, PluginRuntime,
   ScaffoldRustPluginOptions, build_plugin, create_plugin_project_instance,
@@ -27,4 +35,11 @@ pub use plugin_host::{
 pub use runtime::{
   LiveMilkyImplProject, LiveOneBotv11AppProject, LiveOneBotv11ImplProject, LivePluginAppProject,
   PhiliaRpcClientConn, PhiliaRpcHost, build_api_handle_map,
+};
+pub use schema::{
+  ConfigSchemaProvider, JSON_SCHEMA_DRAFT_2020_12, PhiliaFieldCondition, PhiliaFieldLock,
+  PhiliaFieldVariant, PhiliaOptionItem, PhiliaSchemaExt, PhiliaWidgetKind, SECRET_MASK,
+  SchemaBuilder, command_config_schema, field_readonly_name, field_ulid_id, logger_config_schema,
+  milky_impl_schema, onebotv11_app_schema, onebotv11_impl_schema, philia_rpc_schema,
+  rust_app_plugin_schema, sync_schema_into_philia_yml, with_x_philia,
 };

@@ -103,15 +103,25 @@ impl PluginAppHost {
       warn!(client_id = %client_id, "received event for unknown client");
       return false;
     };
-    self
-      .dispatcher
-      .dispatch(
-        event,
-        &base,
-        &self.manager.middlewares,
-        &self.manager.commands,
-        &self.manager.events,
-      )
-      .await
+    if self.manager.has_disabled_plugins() {
+      let mws = self.manager.active_middlewares();
+      let cmds = self.manager.active_commands();
+      let evs = self.manager.active_events();
+      self
+        .dispatcher
+        .dispatch(event, &base, &mws, &cmds, &evs)
+        .await
+    } else {
+      self
+        .dispatcher
+        .dispatch(
+          event,
+          &base,
+          &self.manager.middlewares,
+          &self.manager.commands,
+          &self.manager.events,
+        )
+        .await
+    }
   }
 }

@@ -454,6 +454,7 @@ impl SocketClient {
       Arc::clone(&self.handle),
       tx,
     );
+    session.set_frame_observer(self.opts.frame_observer.clone());
     *self
       .pending_close_cb
       .lock()

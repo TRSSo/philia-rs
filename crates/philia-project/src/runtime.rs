@@ -13,7 +13,7 @@ use philia_onebot::{
   OneBotAppServer, OneBotAppWsClient, OneBotImplApi, OneBotImplServer, OneBotImplWsClient,
   OneBotTransport,
 };
-use philia_plugin::{PluginAppConfig, PluginAppHost};
+use philia_plugin::{PluginAppConfig, PluginAppHost, SubPluginInfo};
 use philia_protocol::{
   EventRouter, EventSubscription, PhiliaApi, PhiliaEvent, RpcApiClient, dispatch_api_call,
 };
@@ -27,6 +27,7 @@ use crate::config::{
   PhiliaRpcPath, PhiliaRpcRole, PhiliaRpcType, ServerPath, parse_host_port_addr,
 };
 use crate::manager::ManagedProject;
+use crate::metrics::DataPlaneMetrics;
 
 fn parse_subscriptions(params: &Value) -> Result<Vec<EventSubscription>> {
   if params.is_null() {
@@ -88,6 +89,7 @@ pub struct PhiliaRpcHost {
   config: PhiliaRpcConfig,
   base_dir: Option<PathBuf>,
   handle: HandleMap,
+  metrics: Arc<DataPlaneMetrics>,
   socket_server: Mutex<Option<SocketServer>>,
   ws_server: Mutex<Option<WsServer>>,
   http_server: Mutex<Option<HttpRpcServer>>,
@@ -102,6 +104,7 @@ impl PhiliaRpcHost {
       config,
       base_dir: None,
       handle,
+      metrics: DataPlaneMetrics::new(),
       socket_server: Mutex::new(None),
       ws_server: Mutex::new(None),
       http_server: Mutex::new(None),
@@ -113,6 +116,15 @@ impl PhiliaRpcHost {
   pub fn with_base_dir(mut self, base_dir: impl Into<PathBuf>) -> Self {
     self.base_dir = Some(base_dir.into());
     self
+  }
+
+  pub fn with_metrics(mut self, metrics: Arc<DataPlaneMetrics>) -> Self {
+    self.metrics = metrics;
+    self
+  }
+
+  pub fn metrics(&self) -> &Arc<DataPlaneMetrics> {
+    &self.metrics
   }
 
   pub async fn local_ws_addr(&self) -> Option<SocketAddr> {
@@ -148,14 +160,16 @@ impl PhiliaRpcHost {
     match (self.config.rpc_type, self.config.role) {
       (PhiliaRpcType::Socket, PhiliaRpcRole::Server) => {
         let path = self.config.resolve_server_socket_path(base)?;
-        let (opts, limit) = self.config.parse_connect_options(false);
+        let (mut opts, limit) = self.config.parse_connect_options(false);
+        opts = opts.with_frame_observer(self.metrics.make_frame_observer());
         let srv = SocketServer::new(self.handle.clone(), opts, limit);
         srv.listen(&path).await?;
         *self.socket_server.lock().await = Some(srv);
       }
       (PhiliaRpcType::Socket, PhiliaRpcRole::Client) => {
         let targets = self.config.resolve_client_socket_paths(base)?;
-        let (opts, _) = self.config.parse_connect_options(false);
+        let (mut opts, _) = self.config.parse_connect_options(false);
+        opts = opts.with_frame_observer(self.metrics.make_frame_observer());
         let mut connected: Vec<Arc<SocketClient>> = Vec::new();
         for target in targets {
           let cli = SocketClient::new(self.handle.clone(), opts.clone());
@@ -175,7 +189,8 @@ impl PhiliaRpcHost {
           Some(PhiliaRpcPath::Single(s)) => parse_host_port_addr(s)?.to_string(),
           _ => return Err(PhiliaError::msg("invalid WebSocket server path")),
         };
-        let (opts, limit) = self.config.parse_connect_options(true);
+        let (mut opts, limit) = self.config.parse_connect_options(true);
+        opts = opts.with_frame_observer(self.metrics.make_frame_observer());
         let srv = WsServer::new(self.handle.clone(), opts, limit);
         srv.listen(&addr).await?;
         *self.ws_server.lock().await = Some(srv);
@@ -186,7 +201,8 @@ impl PhiliaRpcHost {
           Some(PhiliaRpcPath::Single(s)) => vec![s.clone()],
           _ => return Err(PhiliaError::msg("invalid WebSocket client path")),
         };
-        let (opts, _) = self.config.parse_connect_options(true);
+        let (mut opts, _) = self.config.parse_connect_options(true);
+        opts = opts.with_frame_observer(self.metrics.make_frame_observer());
         let mut connected: Vec<Arc<WsClient>> = Vec::new();
         for url in urls {
           let cli = WsClient::new(self.handle.clone(), opts.clone());
@@ -272,11 +288,23 @@ impl PhiliaRpcClientConn {
     handle: HandleMap,
     base_dir: Option<&Path>,
   ) -> Result<Self> {
+    Self::connect_with_options(config, handle, base_dir, None).await
+  }
+
+  pub async fn connect_with_options(
+    config: &PhiliaRpcConfig,
+    handle: HandleMap,
+    base_dir: Option<&Path>,
+    metrics: Option<&Arc<DataPlaneMetrics>>,
+  ) -> Result<Self> {
     config.verify()?;
     match (config.rpc_type, config.role) {
       (PhiliaRpcType::Socket, PhiliaRpcRole::Client) => {
         let targets = config.resolve_client_socket_paths(base_dir)?;
-        let (opts, _) = config.parse_connect_options(false);
+        let (mut opts, _) = config.parse_connect_options(false);
+        if let Some(m) = metrics {
+          opts = opts.with_frame_observer(m.make_frame_observer());
+        }
         let mut last_err = None;
         for target in targets {
           let cli = SocketClient::new(handle.clone(), opts.clone());
@@ -302,7 +330,10 @@ impl PhiliaRpcClientConn {
           Some(PhiliaRpcPath::Single(s)) => vec![s.clone()],
           _ => return Err(PhiliaError::msg("missing WebSocket client URL")),
         };
-        let (opts, _) = config.parse_connect_options(true);
+        let (mut opts, _) = config.parse_connect_options(true);
+        if let Some(m) = metrics {
+          opts = opts.with_frame_observer(m.make_frame_observer());
+        }
         let mut last_err = None;
         for url in urls {
           let cli = WsClient::new(handle.clone(), opts.clone());
@@ -462,6 +493,7 @@ impl OneBotTransport for ReverseWsDynamicTransport {
 /// Managed OneBot v11 Implementation project bridging OneBot WS / reverse-WS <-> Philia RPC.
 pub struct LiveOneBotv11ImplProject {
   config: OneBotv11ImplConfig,
+  metrics: Arc<DataPlaneMetrics>,
   base_dir: Option<PathBuf>,
   ws_client: Mutex<Option<OneBotImplWsClient>>,
   ws_server: Mutex<Option<OneBotImplServer>>,
@@ -474,6 +506,7 @@ impl LiveOneBotv11ImplProject {
   pub fn new(config: OneBotv11ImplConfig) -> Self {
     Self {
       config,
+      metrics: DataPlaneMetrics::new(),
       base_dir: None,
       ws_client: Mutex::new(None),
       ws_server: Mutex::new(None),
@@ -487,12 +520,25 @@ impl LiveOneBotv11ImplProject {
     self.base_dir = Some(base_dir.into());
     self
   }
+
+  pub fn with_metrics(mut self, metrics: Arc<DataPlaneMetrics>) -> Self {
+    self.metrics = metrics;
+    self
+  }
+
+  pub fn metrics(&self) -> &Arc<DataPlaneMetrics> {
+    &self.metrics
+  }
 }
 
 #[async_trait]
 impl ManagedProject for LiveOneBotv11ImplProject {
   fn name(&self) -> &str {
     &self.config.name
+  }
+
+  fn data_plane_metrics(&self) -> Option<Arc<DataPlaneMetrics>> {
+    Some(Arc::clone(&self.metrics))
   }
 
   fn verify_config(&self) -> Result<()> {
@@ -513,7 +559,8 @@ impl ManagedProject for LiveOneBotv11ImplProject {
           self.config.philia.clone(),
           Arc::clone(&api) as Arc<dyn PhiliaApi>,
           Arc::clone(&router),
-        );
+        )
+        .with_metrics(Arc::clone(&self.metrics));
         if let Some(ref dir) = self.base_dir {
           host = host.with_base_dir(dir.clone());
         }
@@ -550,7 +597,8 @@ impl ManagedProject for LiveOneBotv11ImplProject {
           self.config.philia.clone(),
           Arc::clone(&api) as Arc<dyn PhiliaApi>,
           Arc::clone(&router),
-        );
+        )
+        .with_metrics(Arc::clone(&self.metrics));
         if let Some(ref dir) = self.base_dir {
           host = host.with_base_dir(dir.clone());
         }
@@ -614,6 +662,7 @@ impl ManagedProject for LiveOneBotv11ImplProject {
 /// Managed OneBot v11 Application project bridging Philia RPC <-> OneBot App WS/reverse-WS.
 pub struct LiveOneBotv11AppProject {
   config: OneBotv11AppConfig,
+  metrics: Arc<DataPlaneMetrics>,
   base_dir: Option<PathBuf>,
   rpc_conn: Mutex<Option<PhiliaRpcClientConn>>,
   app_server: Mutex<Option<Arc<Mutex<OneBotAppServer>>>>,
@@ -624,6 +673,7 @@ impl LiveOneBotv11AppProject {
   pub fn new(config: OneBotv11AppConfig) -> Self {
     Self {
       config,
+      metrics: DataPlaneMetrics::new(),
       base_dir: None,
       rpc_conn: Mutex::new(None),
       app_server: Mutex::new(None),
@@ -635,12 +685,25 @@ impl LiveOneBotv11AppProject {
     self.base_dir = Some(base_dir.into());
     self
   }
+
+  pub fn with_metrics(mut self, metrics: Arc<DataPlaneMetrics>) -> Self {
+    self.metrics = metrics;
+    self
+  }
+
+  pub fn metrics(&self) -> &Arc<DataPlaneMetrics> {
+    &self.metrics
+  }
 }
 
 #[async_trait]
 impl ManagedProject for LiveOneBotv11AppProject {
   fn name(&self) -> &str {
     &self.config.name
+  }
+
+  fn data_plane_metrics(&self) -> Option<Arc<DataPlaneMetrics>> {
+    Some(Arc::clone(&self.metrics))
   }
 
   fn verify_config(&self) -> Result<()> {
@@ -671,10 +734,11 @@ impl ManagedProject for LiveOneBotv11AppProject {
       }
     });
 
-    let conn = PhiliaRpcClientConn::connect_with_base_dir(
+    let conn = PhiliaRpcClientConn::connect_with_options(
       &self.config.philia,
       handle,
       self.base_dir.as_deref(),
+      Some(&self.metrics),
     )
     .await?;
     let self_info = match conn.api.get_self_info(false).await {
@@ -746,6 +810,7 @@ impl ManagedProject for LiveOneBotv11AppProject {
 /// Managed Milky 1.3 Implementation project bridging Milky HTTP+WS <-> Philia RPC.
 pub struct LiveMilkyImplProject {
   config: MilkyImplConfig,
+  metrics: Arc<DataPlaneMetrics>,
   base_dir: Option<PathBuf>,
   milky_client: Mutex<Option<Arc<MilkyHttpWsClient>>>,
   rpc_host: Mutex<Option<Arc<PhiliaRpcHost>>>,
@@ -756,6 +821,7 @@ impl LiveMilkyImplProject {
   pub fn new(config: MilkyImplConfig) -> Self {
     Self {
       config,
+      metrics: DataPlaneMetrics::new(),
       base_dir: None,
       milky_client: Mutex::new(None),
       rpc_host: Mutex::new(None),
@@ -767,12 +833,25 @@ impl LiveMilkyImplProject {
     self.base_dir = Some(base_dir.into());
     self
   }
+
+  pub fn with_metrics(mut self, metrics: Arc<DataPlaneMetrics>) -> Self {
+    self.metrics = metrics;
+    self
+  }
+
+  pub fn metrics(&self) -> &Arc<DataPlaneMetrics> {
+    &self.metrics
+  }
 }
 
 #[async_trait]
 impl ManagedProject for LiveMilkyImplProject {
   fn name(&self) -> &str {
     &self.config.name
+  }
+
+  fn data_plane_metrics(&self) -> Option<Arc<DataPlaneMetrics>> {
+    Some(Arc::clone(&self.metrics))
   }
 
   fn verify_config(&self) -> Result<()> {
@@ -795,7 +874,8 @@ impl ManagedProject for LiveMilkyImplProject {
       self.config.philia.clone(),
       Arc::clone(&converter) as Arc<dyn PhiliaApi>,
       Arc::clone(&router),
-    );
+    )
+    .with_metrics(Arc::clone(&self.metrics));
     if let Some(ref dir) = self.base_dir {
       host = host.with_base_dir(dir.clone());
     }
@@ -858,6 +938,22 @@ impl LivePluginAppProject {
 impl ManagedProject for LivePluginAppProject {
   fn name(&self) -> &str {
     &self.host.config.name
+  }
+
+  async fn list_sub_plugins(&self) -> Vec<SubPluginInfo> {
+    self.host.manager.list_sub_plugins()
+  }
+
+  async fn set_sub_plugin_enabled(
+    &self,
+    target: &str,
+    enabled: bool,
+  ) -> Result<Vec<SubPluginInfo>> {
+    self
+      .host
+      .manager
+      .set_sub_plugin_enabled(target, enabled)
+      .await
   }
 
   fn verify_config(&self) -> Result<()> {

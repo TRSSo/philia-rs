@@ -14,8 +14,9 @@ use philia_project::{
 use philia_util::{PhiliaError, Result};
 
 use crate::runner::{
-  load_project_from_config, resolve_config_path_arg, spawn_background_project,
-  stop_background_project, wait_shutdown_signal,
+  LaunchWebUiOptions, launch_webui_console, load_project_from_config, resolve_config_path_arg,
+  resolve_webui_entrypoint, spawn_background_project, stop_background_project,
+  wait_shutdown_signal,
 };
 
 /// Abstraction over terminal input/output enabling both interactive terminal sessions
@@ -350,7 +351,8 @@ impl<'a> PhiliaTui<'a> {
         .println("  [c]   Create project         | [n]   Scaffold new Rust plugin");
       self
         .io
-        .println("  [b]   Build workspace plugin | [q]   Exit");
+        .println("  [b]   Build workspace plugin | [w]   Launch WebUI console");
+      self.io.println("  [q]   Exit");
 
       let choice = self.io.prompt("Select option", Some("q"))?;
       let lower = choice.trim().to_ascii_lowercase();
@@ -367,6 +369,10 @@ impl<'a> PhiliaTui<'a> {
         }
       } else if lower == "b" || lower == "build" {
         if let Err(err) = self.build_plugin_wizard(&plugins).await {
+          self.io.println(&format!("Error: {err}"));
+        }
+      } else if lower == "w" || lower == "webui" {
+        if let Err(err) = self.launch_webui_wizard().await {
           self.io.println(&format!("Error: {err}"));
         }
       } else if let Some(p_num) = lower
@@ -395,6 +401,29 @@ impl<'a> PhiliaTui<'a> {
       }
     }
     Ok(())
+  }
+
+  async fn launch_webui_wizard(&self) -> Result<()> {
+    if resolve_webui_entrypoint(&self.workspace_root).is_none() {
+      self.io.println(&format!(
+        "Philia-WebUI is not installed under {}/plugin/Philia-WebUI. Install with: git clone -b lib https://github.com/TRSSo/Philia-WebUI.git plugin/Philia-WebUI",
+        self.workspace_root.display()
+      ));
+      return Ok(());
+    }
+    let host = self.io.prompt("WebUI bind host", Some("127.0.0.1"))?;
+    let port_str = self.io.prompt("WebUI bind port", Some("2538"))?;
+    let port: u16 = port_str
+      .parse()
+      .map_err(|_| PhiliaError::new("TypeError", "port must be an integer between 1 and 65535"))?;
+    launch_webui_console(&LaunchWebUiOptions {
+      root: self.workspace_root.clone(),
+      host,
+      port,
+      token: None,
+      print_only: false,
+    })
+    .await
   }
 
   fn project_badge(&self, proj: &ScannedProject, plugins: &[DiscoveredPlugin]) -> String {

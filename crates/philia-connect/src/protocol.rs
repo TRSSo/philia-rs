@@ -17,6 +17,15 @@ pub const STATUS_ERROR: u8 = 3;
 
 pub type LifecycleCallback = Arc<dyn Fn() + Send + Sync>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FrameDirection {
+  Rx,
+  Tx,
+}
+
+pub type FrameObserver = Arc<dyn Fn(FrameDirection, &str, &Frame, usize) + Send + Sync>;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MetaInfo {
   pub id: String,
@@ -78,6 +87,7 @@ pub struct ConnectOptions {
   pub emit_async_ack: bool,
   pub on_connected: Option<LifecycleCallback>,
   pub on_closed: Option<LifecycleCallback>,
+  pub frame_observer: Option<FrameObserver>,
 }
 
 impl fmt::Debug for ConnectOptions {
@@ -89,6 +99,7 @@ impl fmt::Debug for ConnectOptions {
       .field("emit_async_ack", &self.emit_async_ack)
       .field("on_connected", &self.on_connected.is_some())
       .field("on_closed", &self.on_closed.is_some())
+      .field("frame_observer", &self.frame_observer.is_some())
       .finish()
   }
 }
@@ -102,6 +113,7 @@ impl Default for ConnectOptions {
       emit_async_ack: false,
       on_connected: None,
       on_closed: None,
+      frame_observer: None,
     }
   }
 }
@@ -143,6 +155,11 @@ impl ConnectOptions {
     F: Fn() + Send + Sync + 'static,
   {
     self.on_closed = Some(Arc::new(cb));
+    self
+  }
+
+  pub fn with_frame_observer(mut self, obs: FrameObserver) -> Self {
+    self.frame_observer = Some(obs);
     self
   }
 }

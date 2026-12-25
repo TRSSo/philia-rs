@@ -456,3 +456,104 @@ pub async fn wait_shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
   }
 }
+
+/// Locate a built `Philia-WebUI` server entrypoint (`lib/server/index.js` or `lib/cli.js`)
+/// across `PHILIA_WEBUI_DIR`, `<root>/plugin/Philia-WebUI`, `<root>/plugins/Philia-WebUI`, or `../Philia-WebUI`.
+pub fn resolve_webui_entrypoint(workspace_root: &Path) -> Option<PathBuf> {
+  let mut candidates: Vec<PathBuf> = Vec::new();
+  if let Ok(env_dir) = std::env::var("PHILIA_WEBUI_DIR")
+    && !env_dir.trim().is_empty()
+  {
+    candidates.push(PathBuf::from(env_dir.trim()));
+  }
+  candidates.push(workspace_root.join("plugin").join("Philia-WebUI"));
+  candidates.push(workspace_root.join("plugins").join("Philia-WebUI"));
+  if let Ok(canon) = workspace_root.canonicalize()
+    && let Some(parent) = canon.parent()
+  {
+    candidates.push(parent.join("Philia-WebUI"));
+  } else if let Some(parent) = workspace_root.parent() {
+    candidates.push(parent.join("Philia-WebUI"));
+  }
+
+  for dir in candidates {
+    for rel in [
+      Path::new("lib").join("cli.js"),
+      Path::new("lib").join("server").join("index.js"),
+    ] {
+      let entry = dir.join(rel);
+      if entry.is_file() {
+        return Some(entry);
+      }
+    }
+  }
+  None
+}
+
+#[derive(Debug, Clone)]
+pub struct LaunchWebUiOptions {
+  pub root: PathBuf,
+  pub host: String,
+  pub port: u16,
+  pub token: Option<String>,
+  pub print_only: bool,
+}
+
+pub async fn launch_webui_console(opts: &LaunchWebUiOptions) -> Result<()> {
+  let root_abs = opts
+    .root
+    .canonicalize()
+    .unwrap_or_else(|_| opts.root.clone());
+  let Some(entry) = resolve_webui_entrypoint(&root_abs) else {
+    return Err(PhiliaError::msg(format!(
+      "Philia-WebUI is not installed in {}. Install it with:\n  git clone -b lib https://github.com/TRSSo/Philia-WebUI.git {}/plugin/Philia-WebUI\n  pnpm --dir {}/plugin/Philia-WebUI install --prod",
+      root_abs.display(),
+      root_abs.display(),
+      root_abs.display()
+    )));
+  };
+
+  let mut args = vec![
+    entry.to_string_lossy().to_string(),
+    "--root".to_string(),
+    root_abs.to_string_lossy().to_string(),
+    "--host".to_string(),
+    opts.host.clone(),
+    "--port".to_string(),
+    opts.port.to_string(),
+  ];
+  if let Some(ref tk) = opts.token
+    && !tk.trim().is_empty()
+  {
+    args.push("--token".to_string());
+    args.push(tk.trim().to_string());
+  }
+
+  if opts.print_only {
+    println!("WebUI entrypoint: {}", entry.display());
+    println!("URL: http://{}:{}", opts.host, opts.port);
+    return Ok(());
+  }
+
+  let mut child = tokio::process::Command::new("node")
+    .args(&args)
+    .current_dir(&root_abs)
+    .stdin(std::process::Stdio::inherit())
+    .stdout(std::process::Stdio::inherit())
+    .stderr(std::process::Stdio::inherit())
+    .spawn()
+    .map_err(|e| PhiliaError::msg(format!("failed to start node for Philia-WebUI: {e}")))?;
+
+  tokio::select! {
+    status = child.wait() => {
+      let st = status.map_err(|e| PhiliaError::msg(format!("WebUI wait error: {e}")))?;
+      if !st.success() {
+        return Err(PhiliaError::msg(format!("Philia-WebUI exited with status {st}")));
+      }
+    }
+    () = wait_shutdown_signal() => {
+      let _ = child.kill().await;
+    }
+  }
+  Ok(())
+}
