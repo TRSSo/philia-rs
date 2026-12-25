@@ -183,6 +183,7 @@ impl WsServer {
                         handle_c,
                         tx,
                     );
+                    session.set_frame_observer(opts_c.frame_observer.clone());
                     let state_rm = Arc::clone(&state_c);
                     let active_rm = Arc::clone(&active_c);
                     let user_closed = opts_c.on_closed.clone();

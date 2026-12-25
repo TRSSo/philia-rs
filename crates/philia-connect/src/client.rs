@@ -13,7 +13,9 @@ use tracing::{debug, trace, warn};
 use crate::RpcEndpoint;
 use crate::encoder::Encoder;
 use crate::handle::{CacheState, HandleMap, ReplyCache};
-use crate::protocol::{Frame, MetaInfo, TimeoutConfig, disconnected_error, timeout_error};
+use crate::protocol::{
+  Frame, FrameDirection, FrameObserver, MetaInfo, TimeoutConfig, disconnected_error, timeout_error,
+};
 
 struct PendingCall {
   frame: Frame,
@@ -42,6 +44,7 @@ pub struct RpcSession {
   stopped: AtomicBool,
   tx: Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
   heartbeat_task: Mutex<Option<JoinHandle<()>>>,
+  frame_observer: Mutex<Option<FrameObserver>>,
 }
 
 impl RpcSession {
@@ -70,6 +73,7 @@ impl RpcSession {
       stopped: AtomicBool::new(false),
       tx: Mutex::new(Some(tx)),
       heartbeat_task: Mutex::new(None),
+      frame_observer: Mutex::new(None),
     })
   }
 
@@ -124,6 +128,23 @@ impl RpcSession {
     &self.handle
   }
 
+  pub fn set_frame_observer(&self, observer: Option<FrameObserver>) {
+    if let Ok(mut guard) = self.frame_observer.lock() {
+      *guard = observer;
+    }
+  }
+
+  fn emit_observed_frame(&self, direction: FrameDirection, frame: &Frame, size_bytes: usize) {
+    let obs = self.frame_observer.lock().ok().and_then(|g| g.clone());
+    if let Some(cb) = obs {
+      let peer = self
+        .remote_meta()
+        .map(|m| m.id)
+        .unwrap_or_else(|| self.local_meta.id.clone());
+      cb(direction, &peer, frame, size_bytes);
+    }
+  }
+
   pub fn send_frame(&self, frame: &Frame) -> Result<()> {
     if !self.open.load(Ordering::SeqCst) {
       return Err(disconnected_error("Connection closed"));
@@ -133,6 +154,7 @@ impl RpcSession {
       let enc = self.encoder.lock().expect("encoder poisoned");
       enc.encode(frame)?
     };
+    self.emit_observed_frame(FrameDirection::Tx, frame, encoded.len());
     let tx = self.tx.lock().expect("tx poisoned");
     match tx.as_ref() {
       Some(sender) => sender
@@ -148,12 +170,18 @@ impl RpcSession {
       let enc = self.encoder.lock().expect("encoder poisoned");
       enc.decode(bytes)?
     };
-    self.on_frame(frame);
+    self.emit_observed_frame(FrameDirection::Rx, &frame, bytes.len());
+    self.dispatch_frame(frame);
     Ok(())
   }
 
   /// Dispatch a decoded wire frame.
   pub fn on_frame(self: &Arc<Self>, frame: Frame) {
+    self.emit_observed_frame(FrameDirection::Rx, &frame, 0);
+    self.dispatch_frame(frame);
+  }
+
+  fn dispatch_frame(self: &Arc<Self>, frame: Frame) {
     trace!(?frame, "received RPC frame");
     match frame {
       Frame::Request { id, name, data } => {

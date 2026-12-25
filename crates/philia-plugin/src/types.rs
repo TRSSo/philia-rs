@@ -69,6 +69,14 @@ pub enum CommandMatch {
 }
 
 impl CommandMatcher {
+  pub fn display_trigger(&self) -> String {
+    match self {
+      Self::Exact(s) => s.clone(),
+      Self::Multi(list) => list.join(" | "),
+      Self::Regex(re) => format!("/{}/", re.as_str()),
+    }
+  }
+
   pub fn try_match(&self, msg: &str, split: &str) -> Option<CommandMatch> {
     match self {
       Self::Exact(cmd) => {

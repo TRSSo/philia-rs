@@ -10,7 +10,9 @@ pub use context::{
   PluginContext,
 };
 pub use event::{EventDispatcher, extract_text_message};
-pub use manager::{PluginManager, RegisteredCommand, RegisteredEvent, RegisteredMiddleware};
+pub use manager::{
+  PluginManager, RegisteredCommand, RegisteredEvent, RegisteredMiddleware, SubPluginInfo,
+};
 pub use types::{
   CommandConfig, CommandDef, CommandHandler, CommandMatch, CommandMatcher, EventDef, EventHandler,
   MiddlewareDef, MiddlewareHandler, NextFn, PermissionLevel, Plugin, PluginBuilder, PluginDef,

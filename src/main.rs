@@ -8,8 +8,9 @@ use philia_rs::project::{
 };
 use philia_rs::protocol::TtyImpl;
 use philia_rs::runner::{
-  load_project_from_config, resolve_config_path_arg, spawn_background_project,
-  stop_background_project, validate_project_config_file, wait_shutdown_signal,
+  LaunchWebUiOptions, launch_webui_console, load_project_from_config, resolve_config_path_arg,
+  spawn_background_project, stop_background_project, validate_project_config_file,
+  wait_shutdown_signal,
 };
 use philia_rs::tui::{PhiliaTui, StdioTuiIo};
 use philia_rs::util::{PhiliaError, Result};
@@ -32,6 +33,24 @@ enum Commands {
     /// Workspace root containing Project/, plugin/, or plugins/
     #[arg(long, default_value = ".")]
     root: PathBuf,
+  },
+  /// Launch the Philia-WebUI full-stack management console for this workspace
+  Webui {
+    /// Workspace root containing Project/, plugin/, or plugins/
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    /// HTTP bind host
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+    /// HTTP bind port
+    #[arg(long, default_value_t = 2538)]
+    port: u16,
+    /// Optional Bearer access token override
+    #[arg(long)]
+    token: Option<String>,
+    /// Resolve and print the WebUI entrypoint and URL without spawning the server
+    #[arg(long)]
+    print_only: bool,
   },
   /// Start a Philia implementation or application project in the foreground
   Run {
@@ -151,6 +170,22 @@ async fn run_cli(cli: Cli) -> Result<()> {
       let io = StdioTuiIo;
       let tui = PhiliaTui::new(root, &io);
       tui.run().await
+    }
+    Some(Commands::Webui {
+      root,
+      host,
+      port,
+      token,
+      print_only,
+    }) => {
+      launch_webui_console(&LaunchWebUiOptions {
+        root,
+        host,
+        port,
+        token,
+        print_only,
+      })
+      .await
     }
     Some(Commands::Check { file, kind, root }) => {
       let cfg_path = resolve_config_path_arg(&file);
