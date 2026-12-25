@@ -1,0 +1,9 @@
+.git
+.github
+target
+Project
+plugin
+plugins
+*.log
+*.log.zst
+.DS_Store
