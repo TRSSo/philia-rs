@@ -386,13 +386,16 @@ pub async fn stop_background_project(project_dir: &Path) -> Result<()> {
   client.stop().await?;
   client.close().await;
 
-  for _ in 0..60 {
+  for _ in 0..80 {
     if !ManagerClient::is_project_running(project_dir).await {
       return Ok(());
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
   }
-  Ok(())
+  Err(PhiliaError::msg(format!(
+    "timed out waiting for project at {} to stop",
+    project_dir.display()
+  )))
 }
 
 fn resolve_philia_rs_executable() -> Result<PathBuf> {

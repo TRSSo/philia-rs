@@ -453,14 +453,22 @@ async fn onebot_v11_reverse_ws_impl_bridges_upstream_to_philia_rpc() {
     }
   });
 
-  // Give accept loop a moment to attach session
-  tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-
   let cli_cfg = ConfigBuilder::philia_ws_client(&format!("ws://127.0.0.1:{rpc_port}")).unwrap();
   let conn = PhiliaRpcClientConn::connect(&cli_cfg, HandleMap::new())
     .await
     .unwrap();
-  let info = conn.api.get_self_info(false).await.unwrap();
+
+  let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+  let info = loop {
+    match conn.api.get_self_info(false).await {
+      Ok(info) => break info,
+      Err(err) if tokio::time::Instant::now() < deadline => {
+        let _ = err;
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+      }
+      Err(err) => panic!("timed out waiting for reverse-ws session attachment: {err}"),
+    }
+  };
   assert_eq!(info.id, "10086");
   assert_eq!(info.name, "RevBot");
 
@@ -522,7 +530,7 @@ description = "Rust Worker Binary Plugin"
     let stub_bin = rs_plugin_dir.join("target/debug/rs-worker");
     std::fs::write(
       &stub_bin,
-      "#!/bin/sh\nprintf '\\033[32m INFO\\033[0m rs-worker booted args=%s\\n' \"$*\"\ntrap 'exit 0' TERM INT\nwhile :; do sleep 1; done\n",
+      "#!/bin/sh\nprintf '\\033[32m INFO\\033[0m rs-worker booted args=%s\\n' \"$*\"\nsleep 60 &\nsleep_pid=$!\ntrap 'kill \"$sleep_pid\" 2>/dev/null; exit 0' TERM INT\nwait \"$sleep_pid\"\n",
     )
     .unwrap();
     let mut perms = std::fs::metadata(&stub_bin).unwrap().permissions();
