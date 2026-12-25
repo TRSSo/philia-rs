@@ -478,6 +478,7 @@ pub fn resolve_webui_entrypoint(workspace_root: &Path) -> Option<PathBuf> {
 
   for dir in candidates {
     for rel in [
+      Path::new("lib").join("bin.js"),
       Path::new("lib").join("cli.js"),
       Path::new("lib").join("server").join("index.js"),
     ] {

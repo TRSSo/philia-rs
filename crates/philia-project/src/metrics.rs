@@ -126,7 +126,27 @@ pub fn format_packet_preview(payload: Option<&Value>) -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct DataPlanePeerDto {
+  pub id: String,
+  pub name: String,
+  pub open: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DataPlaneConnectionSnapshotDto {
+  pub has_data_plane: bool,
+  pub active_count: usize,
+  pub peers: Vec<DataPlanePeerDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct ProcessMetricsDto {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub active_connections: Option<usize>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub peers: Option<Vec<DataPlanePeerDto>>,
   pub pid: u32,
   pub started_at: u64,
   pub uptime_ms: u64,
@@ -170,6 +190,7 @@ pub struct DataPlaneMetrics {
   pub tx_frames: AtomicU64,
   pub inbound_events: AtomicU64,
   pub api_calls: AtomicU64,
+  peers: StdRwLock<HashMap<String, DataPlanePeerDto>>,
   taps: StdRwLock<HashMap<u64, PacketTapFn>>,
   next_tap_id: AtomicU64,
 }
@@ -177,6 +198,43 @@ pub struct DataPlaneMetrics {
 impl DataPlaneMetrics {
   pub fn new() -> Arc<Self> {
     Arc::new(Self::default())
+  }
+
+  pub fn register_peer(&self, id: impl Into<String>, name: impl Into<String>) {
+    let id_str = id.into();
+    if id_str.is_empty() {
+      return;
+    }
+    let name_str = name.into();
+    if let Ok(mut map) = self.peers.write() {
+      map.insert(
+        id_str.clone(),
+        DataPlanePeerDto {
+          id: id_str,
+          name: if name_str.is_empty() {
+            "Philia".to_string()
+          } else {
+            name_str
+          },
+          open: true,
+        },
+      );
+    }
+  }
+
+  pub fn unregister_peer(&self, id: &str) {
+    if let Ok(mut map) = self.peers.write() {
+      map.remove(id);
+    }
+  }
+
+  pub fn list_peers(&self) -> Vec<DataPlanePeerDto> {
+    self
+      .peers
+      .read()
+      .ok()
+      .map(|m| m.values().cloned().collect())
+      .unwrap_or_default()
   }
 
   pub fn add_tap(&self, tap: PacketTapFn) -> u64 {
@@ -200,6 +258,15 @@ impl DataPlaneMetrics {
   pub fn make_frame_observer(self: &Arc<Self>) -> FrameObserver {
     let metrics = Arc::clone(self);
     Arc::new(move |direction, peer_id, frame, size_bytes| {
+      if !peer_id.is_empty()
+        && metrics
+          .peers
+          .read()
+          .ok()
+          .is_some_and(|m| !m.contains_key(peer_id))
+      {
+        metrics.register_peer(peer_id, "Philia");
+      }
       match direction {
         FrameDirection::Rx => {
           metrics.rx_frames.fetch_add(1, Ordering::Relaxed);
@@ -303,8 +370,28 @@ impl MetricsManager {
     })
   }
 
+  pub fn list_connections(&self) -> DataPlaneConnectionSnapshotDto {
+    match &self.data_plane {
+      Some(dp) => {
+        let peers = dp.list_peers();
+        let active_count = peers.iter().filter(|p| p.open).count();
+        DataPlaneConnectionSnapshotDto {
+          has_data_plane: true,
+          active_count,
+          peers,
+        }
+      }
+      None => DataPlaneConnectionSnapshotDto {
+        has_data_plane: false,
+        active_count: 0,
+        peers: Vec::new(),
+      },
+    }
+  }
+
   pub fn get(&self) -> ProcessMetricsDto {
     let (rss_bytes, cpu_user_micros, cpu_system_micros) = read_os_process_usage();
+    let snap = self.list_connections();
     let (rx_frames, tx_frames, inbound_events, api_calls) = match &self.data_plane {
       Some(dp) => (
         dp.rx_frames.load(Ordering::Relaxed),
@@ -315,6 +402,8 @@ impl MetricsManager {
       None => (0, 0, 0, 0),
     };
     ProcessMetricsDto {
+      active_connections: Some(snap.active_count),
+      peers: Some(snap.peers),
       pid: std::process::id(),
       started_at: self.started_at_ms,
       uptime_ms: self.started_instant.elapsed().as_millis() as u64,

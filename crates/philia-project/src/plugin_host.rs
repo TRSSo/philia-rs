@@ -1258,6 +1258,10 @@ pub async fn build_plugin(plugin: &DiscoveredPlugin, release: bool) -> Result<Pa
 }
 
 /// Configuration file schema (`Project/{App|Impl}/<name>/config.yml`) for external Rust or TS plugins.
+fn default_plugin_philia_rpc() -> PhiliaRpcConfig {
+  crate::ConfigBuilder::philia_socket_server(None).expect("valid default socket server")
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PluginProjectConfig {
   #[serde(default = "new_ulid")]
@@ -1271,6 +1275,7 @@ pub struct PluginProjectConfig {
   pub binary: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub args: Option<Vec<String>>,
+  #[serde(default = "default_plugin_philia_rpc")]
   pub philia: PhiliaRpcConfig,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub logger: Option<LoggerConfig>,
@@ -1319,12 +1324,23 @@ impl PluginProjectConfig {
 
 /// Create a new project instance directory `<project_root>/{App|Impl}/<instance_name>/config.yml`
 /// bound to a discovered Rust or TypeScript plugin.
-pub fn create_plugin_project_instance(
+pub fn plugin_schema_requires_philia(plugin: &DiscoveredPlugin) -> bool {
+  let Some(ref schema) = plugin.config_schema else {
+    return true;
+  };
+  let Some(props) = schema.get("properties").and_then(Value::as_object) else {
+    return true;
+  };
+  props.contains_key("philia")
+}
+
+pub fn create_plugin_project_with_schema_extra(
   project_root: &Path,
   plugin: &DiscoveredPlugin,
   instance_name: &str,
   kind: ProjectKind,
-  philia: PhiliaRpcConfig,
+  philia: Option<PhiliaRpcConfig>,
+  extra: BTreeMap<String, Value>,
 ) -> Result<PathBuf> {
   let trimmed = instance_name.trim();
   if !is_valid_plugin_name(trimmed) {
@@ -1341,24 +1357,72 @@ pub fn create_plugin_project_instance(
     )));
   }
 
-  let cfg = PluginProjectConfig {
-    id: new_ulid(),
-    name: trimmed.to_string(),
-    plugin: Some(plugin.dir_name.clone()),
-    runtime: Some(plugin.runtime),
-    binary: None,
-    args: if plugin.default_args.is_empty() {
-      None
-    } else {
-      Some(plugin.default_args.clone())
-    },
-    philia,
-    logger: None,
-    manager: None,
-    extra: BTreeMap::new(),
-  };
-  cfg.save(&instance_dir.join("config.yml"))?;
+  if let Some(philia_cfg) = philia {
+    let cfg = PluginProjectConfig {
+      id: new_ulid(),
+      name: trimmed.to_string(),
+      plugin: Some(plugin.dir_name.clone()),
+      runtime: Some(plugin.runtime),
+      binary: None,
+      args: if plugin.default_args.is_empty() {
+        None
+      } else {
+        Some(plugin.default_args.clone())
+      },
+      philia: philia_cfg,
+      logger: None,
+      manager: None,
+      extra,
+    };
+    cfg.save(&instance_dir.join("config.yml"))?;
+  } else {
+    std::fs::create_dir_all(&instance_dir)
+      .map_err(|e| PhiliaError::msg(format!("failed to create {}: {e}", instance_dir.display())))?;
+    let mut doc = serde_yaml_ng::Mapping::new();
+    doc.insert(
+      serde_yaml_ng::Value::String("id".into()),
+      serde_yaml_ng::Value::String(new_ulid()),
+    );
+    doc.insert(
+      serde_yaml_ng::Value::String("name".into()),
+      serde_yaml_ng::Value::String(plugin.dir_name.clone()),
+    );
+    doc.insert(
+      serde_yaml_ng::Value::String("plugin".into()),
+      serde_yaml_ng::Value::String(plugin.dir_name.clone()),
+    );
+    for (k, v) in extra {
+      if k == "id" || k == "name" || k == "plugin" {
+        continue;
+      }
+      if let Ok(yv) = serde_yaml_ng::to_value(v) {
+        doc.insert(serde_yaml_ng::Value::String(k), yv);
+      }
+    }
+    let yaml = serde_yaml_ng::to_string(&serde_yaml_ng::Value::Mapping(doc))
+      .map_err(|e| PhiliaError::msg(format!("failed to serialize YAML: {e}")))?;
+    let cfg_path = instance_dir.join("config.yml");
+    std::fs::write(&cfg_path, yaml)
+      .map_err(|e| PhiliaError::msg(format!("failed to write {}: {e}", cfg_path.display())))?;
+  }
   Ok(instance_dir)
+}
+
+pub fn create_plugin_project_instance(
+  project_root: &Path,
+  plugin: &DiscoveredPlugin,
+  instance_name: &str,
+  kind: ProjectKind,
+  philia: PhiliaRpcConfig,
+) -> Result<PathBuf> {
+  create_plugin_project_with_schema_extra(
+    project_root,
+    plugin,
+    instance_name,
+    kind,
+    Some(philia),
+    BTreeMap::new(),
+  )
 }
 
 /// Validate and save raw YAML edits into `<project_dir>/config.yml`, ensuring the YAML parses
@@ -1366,12 +1430,21 @@ pub fn create_plugin_project_instance(
 pub fn write_validated_project_yaml(project_dir: &Path, raw_yaml: &str) -> Result<PathBuf> {
   let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(raw_yaml)
     .map_err(|e| PhiliaError::new("TypeError", format!("invalid YAML syntax: {e}")))?;
-  let philia_val = doc
-    .get("philia")
-    .ok_or_else(|| PhiliaError::new("TypeError", "config.yml must contain a 'philia' section"))?;
-  let philia_cfg: PhiliaRpcConfig = serde_yaml_ng::from_value(philia_val.clone())
-    .map_err(|e| PhiliaError::new("TypeError", format!("invalid 'philia' section: {e}")))?;
-  philia_cfg.verify()?;
+  let is_service_plugin = doc
+    .get("plugin")
+    .or_else(|| doc.get("name"))
+    .and_then(serde_yaml_ng::Value::as_str)
+    .is_some_and(|n| n.eq_ignore_ascii_case("Philia-WebUI"));
+  if let Some(philia_val) = doc.get("philia") {
+    let philia_cfg: PhiliaRpcConfig = serde_yaml_ng::from_value(philia_val.clone())
+      .map_err(|e| PhiliaError::new("TypeError", format!("invalid 'philia' section: {e}")))?;
+    philia_cfg.verify()?;
+  } else if !is_service_plugin {
+    return Err(PhiliaError::new(
+      "TypeError",
+      "config.yml must contain a 'philia' section",
+    ));
+  }
 
   let target =
     resolve_project_config_file(project_dir).unwrap_or_else(|| project_dir.join("config.yml"));
@@ -1623,16 +1696,19 @@ impl ExternalPluginProject {
         // Launch Node.js loading the plugin's exported `Project` class against `config.yml`.
         let bootstrap = r#"
 import fs from "node:fs";
-import path from "node:path";
+import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 const [entryPath, cfgPath] = process.argv.slice(1);
 const mod = await import(pathToFileURL(entryPath).href);
 let cfg = {};
 try {
-  const YAML = await import("yaml");
-  cfg = YAML.default.parse(fs.readFileSync(cfgPath, "utf8"));
+  const req = createRequire(entryPath);
+  const YAML = req("yaml");
+  cfg = (YAML.parse ?? YAML.default?.parse)(fs.readFileSync(cfgPath, "utf8"));
 } catch {
-  cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+  const YAML = await import("yaml").catch(() => null);
+  if (YAML) cfg = (YAML.parse ?? YAML.default.parse)(fs.readFileSync(cfgPath, "utf8"));
+  else cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
 }
 if (typeof mod.Project === "function") {
   const inst = new mod.Project(cfg);
