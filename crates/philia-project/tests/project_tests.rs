@@ -189,25 +189,47 @@ fn test_onebot_v11_impl_and_app_config_validation() {
   );
   assert!(bad_impl.is_err());
 
-  let ok_app = ConfigBuilder::onebot_v11_app(
+  // Per 11.onebot.dev: App/OneBotv11 provides OneBotv11 service -> `ws` binds listen port, `ws-reverse` connects to app URL
+  let ok_app_ws = ConfigBuilder::onebot_v11_app(
+    "ob-app-ws",
+    OneBotv11ServerConfig {
+      server_type: OneBotv11ServerType::Ws,
+      path: ServerPath::Port(8080),
+    },
+    philia.clone(),
+  );
+  assert!(ok_app_ws.is_ok());
+
+  let ok_app_rev = ConfigBuilder::onebot_v11_app(
+    "ob-app-rev",
+    OneBotv11ServerConfig {
+      server_type: OneBotv11ServerType::WsReverse,
+      path: ServerPath::Url("ws://127.0.0.1:8080/onebot/v11/ws".into()),
+    },
+    philia.clone(),
+  );
+  assert!(ok_app_rev.is_ok());
+
+  // Swapped types on App must be rejected
+  let bad_app_ws_url = ConfigBuilder::onebot_v11_app(
+    "ob-app",
+    OneBotv11ServerConfig {
+      server_type: OneBotv11ServerType::Ws,
+      path: ServerPath::Url("ws://127.0.0.1:8080".into()),
+    },
+    philia.clone(),
+  );
+  assert!(bad_app_ws_url.is_err());
+
+  let bad_app_rev_port = ConfigBuilder::onebot_v11_app(
     "ob-app",
     OneBotv11ServerConfig {
       server_type: OneBotv11ServerType::WsReverse,
       path: ServerPath::Port(8080),
     },
-    philia.clone(),
-  );
-  assert!(ok_app.is_ok());
-
-  let bad_app = ConfigBuilder::onebot_v11_app(
-    "ob-app",
-    OneBotv11ServerConfig {
-      server_type: OneBotv11ServerType::WsReverse,
-      path: ServerPath::Port(0),
-    },
     philia,
   );
-  assert!(bad_app.is_err());
+  assert!(bad_app_rev_port.is_err());
 }
 
 #[test]

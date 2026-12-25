@@ -594,8 +594,11 @@ pub fn onebotv11_impl_schema(default_name: &str) -> Value {
       title: Some("OneBotv11 连接类型".to_string()),
       widget: Some(PhiliaWidgetKind::Select),
       options: Some(vec![
-        PhiliaOptionItem::new("反向 WebSocket 服务端 (ws-reverse)", "ws-reverse"),
-        PhiliaOptionItem::new("正向 WebSocket 客户端 (ws)", "ws"),
+        PhiliaOptionItem::new(
+          "反向 WebSocket (作为应用端监听端口 / ws-reverse)",
+          "ws-reverse",
+        ),
+        PhiliaOptionItem::new("正向 WebSocket (连接 OneBotv11 服务端 / ws)", "ws"),
       ]),
       locks: Some(vec![PhiliaFieldLock {
         when: Some(vec![PhiliaFieldCondition {
@@ -700,20 +703,107 @@ pub fn onebotv11_impl_schema(default_name: &str) -> Value {
 }
 
 pub fn onebotv11_app_schema(default_name: &str) -> Value {
-  let mut base = onebotv11_impl_schema(default_name);
-  if let Value::Object(ref mut map) = base {
-    map.insert(
-      "title".to_string(),
-      Value::String(format!("{default_name} OneBotv11 应用端配置")),
-    );
-    if let Some(Value::Object(props)) = map.get_mut("properties") {
-      props.insert(
-        "philia".to_string(),
-        philia_rpc_schema(ProjectKind::Impl, None),
-      );
-    }
-  }
-  base
+  let server_type = with_x_philia(
+    json!({ "type": "string", "enum": ["ws", "ws-reverse"], "default": "ws" }),
+    PhiliaSchemaExt {
+      title: Some("OneBotv11 连接类型".to_string()),
+      widget: Some(PhiliaWidgetKind::Select),
+      options: Some(vec![
+        PhiliaOptionItem::new("正向 WebSocket (作为 OneBotv11 服务端监听 / ws)", "ws"),
+        PhiliaOptionItem::new(
+          "反向 WebSocket (连接 OneBotv11 应用端 / ws-reverse)",
+          "ws-reverse",
+        ),
+      ]),
+      group: Some("OneBotv11 协议连接".to_string()),
+      order: Some(11),
+      ..Default::default()
+    },
+  );
+  let server_path = with_x_philia(
+    json!({
+      "anyOf": [
+        { "type": "integer", "minimum": 1, "maximum": 65535 },
+        { "type": "string", "minLength": 1 }
+      ]
+    }),
+    PhiliaSchemaExt {
+      title: Some("OneBotv11 监听端口或应用端 URL".to_string()),
+      group: Some("OneBotv11 协议连接".to_string()),
+      order: Some(12),
+      variants: Some(vec![
+        PhiliaFieldVariant {
+          when: vec![PhiliaFieldCondition {
+            path: "./type".to_string(),
+            equals: Some(json!("ws")),
+            not_equals: None,
+            in_values: None,
+          }],
+          schema: json!({
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535,
+            "default": 2536,
+            "title": "正向 WS 监听端口",
+            "x-philia": { "title": "正向 WS 监听端口", "widget": "port" }
+          }),
+        },
+        PhiliaFieldVariant {
+          when: vec![PhiliaFieldCondition {
+            path: "./type".to_string(),
+            equals: Some(json!("ws-reverse")),
+            not_equals: None,
+            in_values: None,
+          }],
+          schema: json!({
+            "type": "string",
+            "format": "ws-url",
+            "title": "反向 WS 应用端地址",
+            "x-philia": {
+              "title": "反向 WS 应用端地址",
+              "placeholder": "ws://127.0.0.1:8080/onebot/v11/ws",
+              "widget": "url"
+            }
+          }),
+        },
+      ]),
+      ..Default::default()
+    },
+  );
+  let server_obj = SchemaBuilder::nested_object("OneBotv11 下游服务")
+    .property("type", true, server_type)
+    .property("path", true, server_path)
+    .x_philia(PhiliaSchemaExt {
+      title: Some("OneBotv11 下游服务".to_string()),
+      group: Some("OneBotv11 协议连接".to_string()),
+      order: Some(10),
+      ..Default::default()
+    })
+    .build();
+  let token = with_x_philia(
+    json!({ "type": "string" }),
+    PhiliaSchemaExt {
+      title: Some("鉴权 Access Token".to_string()),
+      widget: Some(PhiliaWidgetKind::Password),
+      secret: Some(true),
+      omit_if_empty: Some(true),
+      group: Some("OneBotv11 协议连接".to_string()),
+      order: Some(15),
+      ..Default::default()
+    },
+  );
+  SchemaBuilder::root_object(format!("{default_name} OneBotv11 应用端配置"))
+    .property("id", true, field_ulid_id())
+    .property(
+      "name",
+      true,
+      field_readonly_name(default_name, "应用桥接名称"),
+    )
+    .property("server", true, server_obj)
+    .property("access_token", false, token)
+    .property("philia", true, philia_rpc_schema(ProjectKind::Impl, None))
+    .property("logger", false, logger_config_schema())
+    .build()
 }
 
 pub fn milky_impl_schema(default_name: &str) -> Value {

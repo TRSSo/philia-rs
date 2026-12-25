@@ -99,7 +99,7 @@ async fn onebot_v11_impl_to_philia_rpc_to_onebot_v11_app_end_to_end() {
   let app_cfg = ConfigBuilder::onebot_v11_app(
     "E2EApp",
     OneBotv11ServerConfig {
-      server_type: OneBotv11ServerType::WsReverse,
+      server_type: OneBotv11ServerType::Ws,
       path: ServerPath::Port(app_port),
     },
     ConfigBuilder::philia_ws_client(&format!("ws://127.0.0.1:{rpc_port}")).unwrap(),
@@ -633,4 +633,79 @@ philia:
   );
 
   let _ = std::fs::remove_dir_all(&ws_root);
+}
+
+#[tokio::test]
+async fn e2e_onebot_app_ws_reverse_interoperates_with_impl_ws_reverse() {
+  let tmp = std::env::temp_dir().join(format!(
+    "philia-rs-e2e-ob11-rev-{}",
+    philia_rs::util::new_ulid()
+  ));
+  std::fs::create_dir_all(&tmp).unwrap();
+
+  let rev_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let rev_port = rev_probe.local_addr().unwrap().port();
+  drop(rev_probe);
+
+  let backend_rpc_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let backend_rpc_port = backend_rpc_probe.local_addr().unwrap().port();
+  drop(backend_rpc_probe);
+
+  let front_rpc_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let front_rpc_port = front_rpc_probe.local_addr().unwrap().port();
+  drop(front_rpc_probe);
+
+  // 1. Upstream real TtyImpl Philia backend
+  let tty = TtyImpl::new(Some(tmp.clone()));
+  tty.start().await.unwrap();
+  let backend_host = PhiliaRpcHost::new(
+    ConfigBuilder::philia_ws_server(backend_rpc_port).unwrap(),
+    Arc::clone(&tty.api) as Arc<dyn PhiliaApi>,
+    Arc::new(tty.api.event_router.clone()),
+  );
+  backend_host.start().await.unwrap();
+
+  // 2. Consumer side: Impl/OneBotv11 in `ws-reverse` mode listening on `rev_port` (strictly requires X-Self-Id!)
+  let impl_cfg = ConfigBuilder::onebot_v11_impl(
+    "RevConsumerImpl",
+    OneBotv11ServerConfig {
+      server_type: OneBotv11ServerType::WsReverse,
+      path: ServerPath::Port(rev_port),
+    },
+    ConfigBuilder::philia_ws_server(front_rpc_port).unwrap(),
+  )
+  .unwrap();
+  let impl_proj = LiveOneBotv11ImplProject::new(impl_cfg);
+  impl_proj.start().await.unwrap();
+
+  // 3. Provider side: App/OneBotv11 in `ws-reverse` mode connecting OUT to `ws://127.0.0.1:{rev_port}` with X-Self-Id & X-Client-Role!
+  let app_cfg = ConfigBuilder::onebot_v11_app(
+    "RevProviderApp",
+    OneBotv11ServerConfig {
+      server_type: OneBotv11ServerType::WsReverse,
+      path: ServerPath::Url(format!("ws://127.0.0.1:{rev_port}")),
+    },
+    ConfigBuilder::philia_ws_client(&format!("ws://127.0.0.1:{backend_rpc_port}")).unwrap(),
+  )
+  .unwrap();
+  let app_proj = LiveOneBotv11AppProject::new(app_cfg);
+  app_proj.start().await.unwrap();
+
+  tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+  // 4. Call getSelfInfo through Impl/OneBotv11 -> traverses ws-reverse link to App/OneBotv11 -> TtyImpl!
+  let consumer_conn = PhiliaRpcClientConn::connect(
+    &ConfigBuilder::philia_ws_client(&format!("ws://127.0.0.1:{front_rpc_port}")).unwrap(),
+    HandleMap::new(),
+  )
+  .await
+  .unwrap();
+  let self_info = consumer_conn.api.get_self_info(false).await.unwrap();
+  assert!(!self_info.id.is_empty());
+
+  consumer_conn.close().await;
+  app_proj.stop().await.unwrap();
+  impl_proj.stop().await.unwrap();
+  backend_host.stop().await;
+  let _ = std::fs::remove_dir_all(&tmp);
 }
