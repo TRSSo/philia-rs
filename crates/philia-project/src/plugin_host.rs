@@ -1661,6 +1661,10 @@ impl ManagedProject for ExternalPluginProject {
       .stdout(Stdio::piped())
       .stderr(Stdio::piped())
       .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+      cmd.process_group(0);
+    }
 
     let mut child = cmd.spawn().map_err(|e| {
       PhiliaError::msg(format!(
@@ -1669,34 +1673,22 @@ impl ManagedProject for ExternalPluginProject {
       ))
     })?;
 
-    // Brief early check so immediate binary/config crashes fail startup cleanly.
-    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
-    if let Ok(Some(status)) = child.try_wait()
-      && !status.success()
-    {
-      let mut err_text = String::new();
-      if let Some(mut stderr) = child.stderr.take() {
-        use tokio::io::AsyncReadExt as _;
-        let _ = stderr.read_to_string(&mut err_text).await;
-      }
-      return Err(PhiliaError::msg(format!(
-        "plugin '{}' exited immediately ({status}): {}",
-        self.config.name,
-        err_text.trim()
-      )));
-    }
-
     let log_dir = self.project_dir.join("Log").join("runtime");
     let _ = std::fs::create_dir_all(&log_dir);
     let log_file_path = log_dir.join("plugin.log");
 
     let logger_opt = self.logger_manager.lock().await.clone();
+    let early_stderr = Arc::new(Mutex::new(Vec::<String>::new()));
+    let first_log_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let first_log_notify = Arc::new(tokio::sync::Notify::new());
     let mut tasks = Vec::new();
 
     if let Some(stdout) = child.stdout.take() {
       let name = self.config.name.clone();
       let logger = logger_opt.clone();
       let file_path = log_file_path.clone();
+      let seen = Arc::clone(&first_log_seen);
+      let notify = Arc::clone(&first_log_notify);
       tasks.push(tokio::spawn(async move {
         let mut lines = BufReader::new(stdout).lines();
         while let Ok(Some(raw_line)) = lines.next_line().await {
@@ -1709,28 +1701,73 @@ impl ManagedProject for ExternalPluginProject {
             let lvl = infer_log_level(&line, LoggerLevel::INFO);
             lm.log(name.clone(), lvl, vec![line]).await;
           }
+          if !seen.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            notify.notify_waiters();
+          }
         }
       }));
     }
 
+    let mut stderr_task_opt = None;
     if let Some(stderr) = child.stderr.take() {
       let name = self.config.name.clone();
       let logger = logger_opt;
       let file_path = log_file_path;
-      tasks.push(tokio::spawn(async move {
+      let early_err = Arc::clone(&early_stderr);
+      let seen = Arc::clone(&first_log_seen);
+      let notify = Arc::clone(&first_log_notify);
+      stderr_task_opt = Some(tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(raw_line)) = lines.next_line().await {
           let line = strip_ansi_escapes(&raw_line);
           if line.trim().is_empty() {
             continue;
           }
+          {
+            let mut guard = early_err.lock().await;
+            if guard.len() < 32 {
+              guard.push(line.clone());
+            }
+          }
           append_log_file(&file_path, "ERR", &line);
           if let Some(ref lm) = logger {
             let lvl = infer_log_level(&line, LoggerLevel::WARN);
             lm.log(name.clone(), lvl, vec![line]).await;
           }
+          if !seen.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            notify.notify_waiters();
+          }
         }
       }));
+    }
+    if let Some(t) = stderr_task_opt {
+      tasks.push(t);
+    }
+
+    // Brief early check so immediate binary/config crashes fail startup cleanly.
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    if let Ok(Some(status)) = child.try_wait()
+      && !status.success()
+    {
+      tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+      for t in tasks {
+        t.abort();
+      }
+      let err_text = early_stderr.lock().await.join("\n");
+      return Err(PhiliaError::msg(format!(
+        "plugin '{}' exited immediately ({status}): {}",
+        self.config.name,
+        err_text.trim()
+      )));
+    }
+
+    // Allow initial startup banner lines to flush into LoggerManager on slower CI runners.
+    if !first_log_seen.load(std::sync::atomic::Ordering::SeqCst) {
+      let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        first_log_notify.notified(),
+      )
+      .await;
     }
 
     *self.log_tasks.lock().await = tasks;
@@ -1748,8 +1785,11 @@ impl ManagedProject for ExternalPluginProject {
           fn kill(pid: i32, sig: i32) -> i32;
         }
         // SIGTERM is 15 on Linux, macOS, FreeBSD, OpenBSD, and NetBSD.
+        // Signal the entire process group first so child helpers do not hold stdio pipes open.
         unsafe {
-          let _ = kill(raw_pid, 15);
+          if kill(-raw_pid, 15) != 0 {
+            let _ = kill(raw_pid, 15);
+          }
         }
       }
       #[cfg(unix)]
@@ -1757,6 +1797,16 @@ impl ManagedProject for ExternalPluginProject {
         let waited =
           tokio::time::timeout(std::time::Duration::from_millis(1200), child.wait()).await;
         if waited.is_err() {
+          if let Some(pid) = child.id()
+            && let Ok(raw_pid) = i32::try_from(pid)
+          {
+            unsafe extern "C" {
+              fn kill(pid: i32, sig: i32) -> i32;
+            }
+            unsafe {
+              let _ = kill(-raw_pid, 9);
+            }
+          }
           let _ = child.kill().await;
           let _ = child.wait().await;
         }

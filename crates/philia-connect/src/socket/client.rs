@@ -173,13 +173,14 @@ async fn connect_raw(path: &str) -> Result<RawSocket> {
     #[cfg(target_os = "linux")]
     {
       let socket_path = crate::socket::address::resolve_unix_socket_path(path);
+      let fs_bind_path = crate::socket::address::unix_socket_bind_path(&socket_path);
       if crate::socket::address::has_unix_uri_scheme(path) {
-        let stream = tokio::net::UnixStream::connect(&socket_path)
+        let stream = tokio::net::UnixStream::connect(&fs_bind_path)
           .await
           .map_err(|e| {
             PhiliaError::new(
               "ConnectError",
-              format!("Unix connect {} failed: {e}", socket_path.display()),
+              format!("Unix connect {} failed: {e}", fs_bind_path.display()),
             )
           })?;
         return Ok(RawSocket::Unix(stream));
@@ -205,9 +206,9 @@ async fn connect_raw(path: &str) -> Result<RawSocket> {
           if !path.starts_with('\0')
             && {
               use std::os::unix::fs::FileTypeExt;
-              std::fs::symlink_metadata(&socket_path).is_ok_and(|m| m.file_type().is_socket())
+              std::fs::symlink_metadata(&fs_bind_path).is_ok_and(|m| m.file_type().is_socket())
             }
-            && let Ok(stream) = tokio::net::UnixStream::connect(&socket_path).await
+            && let Ok(stream) = tokio::net::UnixStream::connect(&fs_bind_path).await
           {
             return Ok(RawSocket::Unix(stream));
           }
@@ -224,12 +225,13 @@ async fn connect_raw(path: &str) -> Result<RawSocket> {
     #[cfg(all(unix, not(target_os = "linux")))]
     {
       let socket_path = crate::socket::address::resolve_unix_socket_path(path);
-      let stream = tokio::net::UnixStream::connect(&socket_path)
+      let bind_path = crate::socket::address::unix_socket_bind_path(&socket_path);
+      let stream = tokio::net::UnixStream::connect(&bind_path)
         .await
         .map_err(|e| {
           PhiliaError::new(
             "ConnectError",
-            format!("Unix connect {} failed: {e}", socket_path.display()),
+            format!("Unix connect {} failed: {e}", bind_path.display()),
           )
         })?;
       Ok(RawSocket::Unix(stream))

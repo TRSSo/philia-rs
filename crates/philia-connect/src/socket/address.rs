@@ -292,9 +292,95 @@ pub fn resolve_ipc_path(path: &str) -> PathBuf {
   normalize_lexical_path(&joined)
 }
 
+#[cfg(any(
+  target_vendor = "apple",
+  target_os = "freebsd",
+  target_os = "openbsd",
+  target_os = "netbsd",
+  target_os = "dragonfly"
+))]
+pub const MAX_UNIX_SOCKET_PATH_LEN: usize = 103;
+
+#[cfg(all(
+  unix,
+  not(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+  ))
+))]
+pub const MAX_UNIX_SOCKET_PATH_LEN: usize = 107;
+
+/// Canonicalize the deepest existing ancestor directory of `path` while preserving any
+/// non-existent trailing components (normalizing e.g. `/var/folders/...` to
+/// `/private/var/folders/...` on macOS so parent and child processes agree on the exact path).
+#[cfg(unix)]
+pub fn canonicalize_existing_ancestor(path: &Path) -> PathBuf {
+  let mut tail = Vec::new();
+  let mut cur = path;
+  loop {
+    if let Ok(canon) = std::fs::canonicalize(cur) {
+      let mut out = canon;
+      for part in tail.into_iter().rev() {
+        out.push(part);
+      }
+      return out;
+    }
+    let Some(name) = cur.file_name() else {
+      return path.to_path_buf();
+    };
+    tail.push(name.to_os_string());
+    let Some(parent) = cur.parent() else {
+      return path.to_path_buf();
+    };
+    cur = parent;
+  }
+}
+
 #[cfg(unix)]
 pub fn resolve_unix_socket_path(path: &str) -> PathBuf {
-  resolve_ipc_path(path)
+  let resolved = resolve_ipc_path(path);
+  #[cfg(not(target_os = "linux"))]
+  {
+    canonicalize_existing_ancestor(&resolved)
+  }
+  #[cfg(target_os = "linux")]
+  {
+    resolved
+  }
+}
+
+/// Return the filesystem path to bind or connect for a Unix domain socket.
+///
+/// Paths within `MAX_UNIX_SOCKET_PATH_LEN` (`103` on Apple/BSD, `107` on Linux) are used
+/// directly for full compatibility with `TRSSo/Philia`. Overlong paths deterministically map
+/// to `/tmp/philia-ipc-<sha256_hex_24>.sock` (`45` bytes) so `bind`/`connect` never fail with `SUN_LEN`.
+#[cfg(unix)]
+pub fn unix_socket_bind_path(resolved: &Path) -> PathBuf {
+  use sha2::{Digest, Sha256};
+  use std::os::unix::ffi::OsStrExt;
+
+  let canonical = canonicalize_existing_ancestor(resolved);
+  if resolved.as_os_str().as_bytes().len() <= MAX_UNIX_SOCKET_PATH_LEN
+    && canonical.as_os_str().as_bytes().len() <= MAX_UNIX_SOCKET_PATH_LEN
+  {
+    return canonical;
+  }
+  let digest = Sha256::digest(canonical.as_os_str().as_bytes());
+  let mut hex = String::with_capacity(24);
+  for b in &digest[..12] {
+    use std::fmt::Write as _;
+    let _ = write!(hex, "{b:02x}");
+  }
+  let tmp_base = canonicalize_existing_ancestor(Path::new("/tmp"));
+  let candidate = tmp_base.join(format!("philia-ipc-{hex}.sock"));
+  if candidate.as_os_str().as_bytes().len() <= MAX_UNIX_SOCKET_PATH_LEN {
+    candidate
+  } else {
+    PathBuf::from(format!("/tmp/philia-ipc-{hex}.sock"))
+  }
 }
 
 /// Remove an existing Unix socket file at `socket_path` only if it is an actual `S_IFSOCK` socket

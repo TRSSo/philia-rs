@@ -272,22 +272,30 @@ impl SocketServer {
       {
         let explicit_fs = crate::socket::address::has_unix_uri_scheme(path);
         let socket_path = crate::socket::address::resolve_unix_socket_path(path);
-        let listener = if explicit_fs {
+        let bind_path = if explicit_fs {
           if let Some(parent) = socket_path.parent() {
             let _ = std::fs::create_dir_all(parent);
           }
-          crate::socket::address::remove_stale_unix_socket(&socket_path);
-          let l = tokio::net::UnixListener::bind(&socket_path).map_err(|e| {
+          crate::socket::address::unix_socket_bind_path(&socket_path)
+        } else {
+          socket_path.clone()
+        };
+        let listener = if explicit_fs {
+          if let Some(parent) = bind_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+          }
+          crate::socket::address::remove_stale_unix_socket(&bind_path);
+          let l = tokio::net::UnixListener::bind(&bind_path).map_err(|e| {
             PhiliaError::new(
               "BindError",
-              format!("Unix bind {} failed: {e}", socket_path.display()),
+              format!("Unix bind {} failed: {e}", bind_path.display()),
             )
           })?;
           *self
             .cleanup_socket_path
             .lock()
-            .expect("cleanup_socket_path poisoned") = Some(socket_path.clone());
-          info!(path = %socket_path.display(), "unix filesystem socket server listening");
+            .expect("cleanup_socket_path poisoned") = Some(bind_path.clone());
+          info!(path = %bind_path.display(), "unix filesystem socket server listening");
           l
         } else {
           let abstract_addr = crate::socket::address::make_linux_abstract_addr(&socket_path)?;
@@ -356,7 +364,7 @@ impl SocketServer {
             }
           }
           if explicit_fs {
-            crate::socket::address::remove_stale_unix_socket(&socket_path);
+            crate::socket::address::remove_stale_unix_socket(&bind_path);
           }
         });
         *self.accept_task.lock().expect("accept task poisoned") = Some(task);
@@ -368,18 +376,22 @@ impl SocketServer {
         if let Some(parent) = socket_path.parent() {
           let _ = std::fs::create_dir_all(parent);
         }
-        crate::socket::address::remove_stale_unix_socket(&socket_path);
-        let listener = tokio::net::UnixListener::bind(&socket_path).map_err(|e| {
+        let bind_path = crate::socket::address::unix_socket_bind_path(&socket_path);
+        if let Some(parent) = bind_path.parent() {
+          let _ = std::fs::create_dir_all(parent);
+        }
+        crate::socket::address::remove_stale_unix_socket(&bind_path);
+        let listener = tokio::net::UnixListener::bind(&bind_path).map_err(|e| {
           PhiliaError::new(
             "BindError",
-            format!("Unix bind {} failed: {e}", socket_path.display()),
+            format!("Unix bind {} failed: {e}", bind_path.display()),
           )
         })?;
         *self
           .cleanup_socket_path
           .lock()
-          .expect("cleanup_socket_path poisoned") = Some(socket_path.clone());
-        info!(path = %socket_path.display(), "unix socket server listening");
+          .expect("cleanup_socket_path poisoned") = Some(bind_path.clone());
+        info!(path = %bind_path.display(), "unix socket server listening");
 
         let state = Arc::clone(&self.state);
         let handle = Arc::clone(&self.handle);
@@ -419,7 +431,7 @@ impl SocketServer {
                 }
             }
           }
-          crate::socket::address::remove_stale_unix_socket(&socket_path);
+          crate::socket::address::remove_stale_unix_socket(&bind_path);
         });
         *self.accept_task.lock().expect("accept task poisoned") = Some(task);
         Ok(())

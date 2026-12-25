@@ -760,13 +760,7 @@ async fn test_tcp_reconnect_isolates_pending_calls_and_close_cancels() {
     .connect_with_reconnect(&format!("tcp://{addr}"), Duration::from_millis(50))
     .unwrap();
 
-  for _ in 0..40 {
-    if client.is_open() {
-      break;
-    }
-    tokio::time::sleep(Duration::from_millis(10)).await;
-  }
-  assert!(client.is_open());
+  wait_until(Duration::from_secs(2), || client.is_open()).await;
 
   let c1 = Arc::clone(&client);
   let pending = tokio::spawn(async move { c1.request_raw("ping", Value::Null).await });
@@ -1121,7 +1115,7 @@ async fn test_default_async_ack_and_idle_heartbeat_and_lifecycle_callbacks() {
 
   let srv_handle = HandleMap::new();
   srv_handle.set("slowOp", |_params, _ep| async move {
-    tokio::time::sleep(Duration::from_millis(260)).await;
+    tokio::time::sleep(Duration::from_millis(550)).await;
     Ok(json!("completed"))
   });
 
@@ -1134,10 +1128,10 @@ async fn test_default_async_ack_and_idle_heartbeat_and_lifecycle_callbacks() {
   let cl = Arc::clone(&closed_count);
   let cli_opts = ConnectOptions::default()
     .with_timeout(TimeoutConfig {
-      send: Duration::from_millis(120),
-      // Set wait shorter than slowOp (260ms) so request ONLY succeeds if server emits
-      // default 200ms Frame::Async (code: 2) before wait expires!
-      wait: Duration::from_millis(235),
+      send: Duration::from_millis(150),
+      // Set wait comfortably above the 200ms default Frame::Async timer and below
+      // slowOp (550ms) so shared CI runners do not flake on timer jitter.
+      wait: Duration::from_millis(380),
       idle: Duration::from_millis(80),
       retry: 1,
     })
@@ -1169,7 +1163,7 @@ async fn test_default_async_ack_and_idle_heartbeat_and_lifecycle_callbacks() {
   assert!(client.is_open());
 
   client.close().await;
-  wait_until(Duration::from_millis(500), || {
+  wait_until(Duration::from_secs(2), || {
     closed_count.load(Ordering::SeqCst) >= 1
   })
   .await;
@@ -1465,4 +1459,65 @@ fn test_ipc_uri_percent_decoding_drive_unc_and_malformed_sequences() {
     strip_ipc_uri_prefix("/tmp/literal%20path.sock"),
     Path::new("/tmp/literal%20path.sock")
   );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_overlong_unix_socket_fallback_and_symlink_ancestor_roundtrip() {
+  use philia_connect::socket::{
+    MAX_UNIX_SOCKET_PATH_LEN, canonicalize_existing_ancestor, unix_socket_bind_path,
+  };
+  use std::os::unix::ffi::OsStrExt;
+
+  let id = philia_util::new_ulid();
+  let root = std::env::temp_dir().join(format!("philia-long-uds-{id}"));
+  let real_dir = root.join("real");
+  let link_dir = root.join("link");
+  std::fs::create_dir_all(&real_dir).unwrap();
+  std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+  let suffix = format!("{}/{}/Manager/Philia.sock", "a".repeat(56), "b".repeat(56));
+  let via_real = real_dir.join(&suffix);
+  let via_link = link_dir.join(&suffix);
+  assert!(
+    via_real.as_os_str().as_bytes().len() > 130,
+    "expected >130-byte logical socket path"
+  );
+
+  let canon_real = canonicalize_existing_ancestor(&via_real);
+  let canon_link = canonicalize_existing_ancestor(&via_link);
+  assert_eq!(canon_real, canon_link);
+
+  let bind_real = unix_socket_bind_path(&via_real);
+  let bind_link = unix_socket_bind_path(&via_link);
+  assert_eq!(bind_real, bind_link);
+  assert!(bind_real.as_os_str().as_bytes().len() <= MAX_UNIX_SOCKET_PATH_LEN);
+
+  let srv_handle = HandleMap::new();
+  srv_handle.set("ping", |_p, _ep| async move { Ok(json!("overlong-ok")) });
+  let srv = SocketServer::from_defaults(srv_handle);
+  srv
+    .listen(&format!("unix://{}", via_real.display()))
+    .await
+    .unwrap();
+  assert!(bind_real.exists());
+
+  // Connect via the symlinked overlong path to verify identical fallback resolution across aliases.
+  let cli = SocketClient::from_defaults(HandleMap::new());
+  cli
+    .connect(&format!("unix://{}", via_link.display()))
+    .await
+    .unwrap();
+  assert_eq!(
+    cli.request_raw("ping", Value::Null).await.unwrap(),
+    json!("overlong-ok")
+  );
+
+  cli.close().await;
+  srv.close().await;
+  assert!(
+    !bind_real.exists(),
+    "SocketServer::close() should unlink overlong fallback socket"
+  );
+  let _ = std::fs::remove_dir_all(&root);
 }
