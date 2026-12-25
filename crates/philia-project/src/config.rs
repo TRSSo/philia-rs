@@ -629,23 +629,47 @@ pub struct OneBotv11ServerConfig {
 }
 
 impl OneBotv11ServerConfig {
-  pub fn verify(&self) -> Result<()> {
+  /// Validate `server` for an `Impl/OneBotv11` project (Philia consumes upstream OneBotv11 service:
+  /// `ws` = connect to upstream OneBotv11 server URL; `ws-reverse` = listen on local port for upstream).
+  pub fn verify_for_impl(&self) -> Result<()> {
     match self.server_type {
       OneBotv11ServerType::Ws => match &self.path {
         ServerPath::Url(s) if !s.trim().is_empty() => Ok(()),
         _ => Err(PhiliaError::new(
           "TypeError",
-          "OneBotv11 ws server path must be a non-empty string",
+          "OneBotv11 Impl ws server path must be a non-empty ws:// or wss:// URL string",
         )),
       },
       OneBotv11ServerType::WsReverse => {
-        let _ = self.ws_reverse_bind_addr()?;
+        let _ = self.ws_bind_addr()?;
         Ok(())
       }
     }
   }
 
-  pub fn ws_reverse_bind_addr(&self) -> Result<SocketAddr> {
+  /// Validate `server` for an `App/OneBotv11` project (Philia provides OneBotv11 service to downstream apps:
+  /// `ws` = listen on local port as OneBotv11 server; `ws-reverse` = connect out to downstream OneBotv11 app URL).
+  pub fn verify_for_app(&self) -> Result<()> {
+    match self.server_type {
+      OneBotv11ServerType::Ws => {
+        let _ = self.ws_bind_addr()?;
+        Ok(())
+      }
+      OneBotv11ServerType::WsReverse => match &self.path {
+        ServerPath::Url(s) if !s.trim().is_empty() => Ok(()),
+        _ => Err(PhiliaError::new(
+          "TypeError",
+          "OneBotv11 App ws-reverse server path must be a non-empty ws:// or wss:// URL string",
+        )),
+      },
+    }
+  }
+
+  pub fn verify(&self) -> Result<()> {
+    self.verify_for_impl()
+  }
+
+  pub fn ws_bind_addr(&self) -> Result<SocketAddr> {
     match &self.path {
       ServerPath::Port(port) if *port >= 1 => format!("127.0.0.1:{port}")
         .parse()
@@ -653,14 +677,18 @@ impl OneBotv11ServerConfig {
       ServerPath::Url(s) => parse_host_port_addr(s).map_err(|_| {
         PhiliaError::new(
           "TypeError",
-          "OneBotv11 ws-reverse port must be in 1..=65535 or tcp://host:port",
+          "OneBotv11 listen port must be in 1..=65535 or host:port",
         )
       }),
       _ => Err(PhiliaError::new(
         "TypeError",
-        "OneBotv11 ws-reverse port must be in 1..=65535",
+        "OneBotv11 listen port must be in 1..=65535",
       )),
     }
+  }
+
+  pub fn ws_reverse_bind_addr(&self) -> Result<SocketAddr> {
+    self.ws_bind_addr()
   }
 }
 
@@ -680,7 +708,7 @@ pub struct OneBotv11ImplConfig {
 
 impl OneBotv11ImplConfig {
   pub fn verify(&self) -> Result<()> {
-    self.server.verify()?;
+    self.server.verify_for_impl()?;
     self.philia.verify()?;
     if let Some(ref mgr) = self.manager {
       mgr.verify()?;
@@ -705,7 +733,7 @@ pub struct OneBotv11AppConfig {
 
 impl OneBotv11AppConfig {
   pub fn verify(&self) -> Result<()> {
-    self.server.verify()?;
+    self.server.verify_for_app()?;
     self.philia.verify()?;
     if let Some(ref mgr) = self.manager {
       mgr.verify()?;

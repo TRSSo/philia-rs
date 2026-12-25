@@ -751,8 +751,8 @@ impl ManagedProject for LiveOneBotv11AppProject {
     let self_id = self_info.id.parse::<i64>().unwrap_or(10000);
 
     match (&self.config.server.server_type, &self.config.server.path) {
-      (OneBotv11ServerType::WsReverse, _) => {
-        let addr = match self.config.server.ws_reverse_bind_addr() {
+      (OneBotv11ServerType::Ws, _) => {
+        let addr = match self.config.server.ws_bind_addr() {
           Ok(a) => a,
           Err(e) => {
             conn.close().await;
@@ -770,7 +770,7 @@ impl ManagedProject for LiveOneBotv11AppProject {
         *server_slot.lock().await = Some(Arc::clone(&wrapped));
         *self.app_server.lock().await = Some(wrapped);
       }
-      (OneBotv11ServerType::Ws, ServerPath::Url(url)) => {
+      (OneBotv11ServerType::WsReverse, ServerPath::Url(url)) => {
         let cli = OneBotAppWsClient::connect(
           url,
           Arc::clone(&conn.api),

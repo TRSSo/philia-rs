@@ -613,23 +613,50 @@ impl<'a> PhiliaTui<'a> {
         let inst_name = self.io.prompt("Project instance name", Some("OneBotv11"))?;
         let srv_type_str = self
           .io
-          .prompt("OneBotv11 server mode (ws/ws-reverse)", Some("ws"))?;
-        let server = if srv_type_str.eq_ignore_ascii_case("ws-reverse") {
-          let port_str = self.io.prompt("Reverse WS listen port", Some("8080"))?;
-          let port: u16 = port_str
-            .parse()
-            .map_err(|_| PhiliaError::msg("invalid port"))?;
-          OneBotv11ServerConfig {
-            server_type: OneBotv11ServerType::WsReverse,
-            path: ServerPath::Port(port),
+          .prompt("OneBotv11 mode (ws/ws-reverse)", Some("ws"))?;
+        let is_reverse = srv_type_str.eq_ignore_ascii_case("ws-reverse");
+        let server = match (kind, is_reverse) {
+          (ProjectKind::Impl, false) => {
+            let url = self.io.prompt(
+              "OneBotv11 service WebSocket URL (forward WS)",
+              Some("ws://127.0.0.1:3001"),
+            )?;
+            OneBotv11ServerConfig {
+              server_type: OneBotv11ServerType::Ws,
+              path: ServerPath::Url(url),
+            }
           }
-        } else {
-          let url = self
-            .io
-            .prompt("OneBotv11 WebSocket URL", Some("ws://127.0.0.1:3001"))?;
-          OneBotv11ServerConfig {
-            server_type: OneBotv11ServerType::Ws,
-            path: ServerPath::Url(url),
+          (ProjectKind::Impl, true) => {
+            let port_str = self.io.prompt("Reverse WS listen port", Some("2536"))?;
+            let port: u16 = port_str
+              .parse()
+              .map_err(|_| PhiliaError::msg("invalid port"))?;
+            OneBotv11ServerConfig {
+              server_type: OneBotv11ServerType::WsReverse,
+              path: ServerPath::Port(port),
+            }
+          }
+          (ProjectKind::App, false) => {
+            let port_str = self
+              .io
+              .prompt("OneBotv11 forward WS listen port", Some("2536"))?;
+            let port: u16 = port_str
+              .parse()
+              .map_err(|_| PhiliaError::msg("invalid port"))?;
+            OneBotv11ServerConfig {
+              server_type: OneBotv11ServerType::Ws,
+              path: ServerPath::Port(port),
+            }
+          }
+          (ProjectKind::App, true) => {
+            let url = self.io.prompt(
+              "OneBotv11 application reverse WS URL",
+              Some("ws://127.0.0.1:8080/onebot/v11/ws"),
+            )?;
+            OneBotv11ServerConfig {
+              server_type: OneBotv11ServerType::WsReverse,
+              path: ServerPath::Url(url),
+            }
           }
         };
         let token = self

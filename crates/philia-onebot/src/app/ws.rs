@@ -131,7 +131,7 @@ async fn handle_app_socket(
   let _ = writer.await;
 }
 
-/// OneBot v11 application-side reverse-WS server backed by a [`PhiliaApi`].
+/// OneBot v11 forward-WS (`ws`) server providing OneBot v11 service backed by a [`PhiliaApi`].
 pub struct OneBotAppServer {
   local_addr: SocketAddr,
   protocol: OneBotAppProtocol,
@@ -226,7 +226,7 @@ impl Drop for OneBotAppServer {
   }
 }
 
-/// OneBot v11 application-side forward-WS client connecting to an OneBot app server.
+/// OneBot v11 reverse-WS (`ws-reverse`) client connecting to a downstream OneBot v11 application server.
 pub struct OneBotAppWsClient {
   protocol: OneBotAppProtocol,
   outbound_tx: mpsc::UnboundedSender<String>,
@@ -244,6 +244,14 @@ impl OneBotAppWsClient {
     let mut req = url
       .into_client_request()
       .map_err(|e| PhiliaError::msg(format!("invalid WebSocket URL {url}: {e}")))?;
+    let self_id_header = self_id
+      .to_string()
+      .parse()
+      .map_err(|e| PhiliaError::msg(format!("invalid X-Self-Id header: {e}")))?;
+    req.headers_mut().insert("X-Self-Id", self_id_header);
+    req
+      .headers_mut()
+      .insert("X-Client-Role", http::HeaderValue::from_static("Universal"));
     if let Some(token) = access_token.filter(|t| !t.is_empty()) {
       let header_val = format!("Bearer {token}")
         .parse()
