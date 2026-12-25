@@ -875,7 +875,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "philia-connect"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -903,7 +903,7 @@ dependencies = [
 
 [[package]]
 name = "philia-milky"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -924,7 +924,7 @@ dependencies = [
 
 [[package]]
 name = "philia-oicq"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -941,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "philia-onebot"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -963,7 +963,7 @@ dependencies = [
 
 [[package]]
 name = "philia-plugin"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "async-trait",
  "philia-connect",
@@ -979,7 +979,7 @@ dependencies = [
 
 [[package]]
 name = "philia-project"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "async-trait",
  "philia-connect",
@@ -998,7 +998,7 @@ dependencies = [
 
 [[package]]
 name = "philia-protocol"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1014,7 +1014,7 @@ dependencies = [
 
 [[package]]
 name = "philia-rs"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "clap",
  "futures-util",
@@ -1036,7 +1036,7 @@ dependencies = [
 
 [[package]]
 name = "philia-util"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "base64 0.22.1",
  "bytes",

@@ -96,8 +96,8 @@ fn sender_to_member(sender: Option<&Value>, fallback_uid: &str) -> GroupMemberIn
 
 /// Convert an incoming OneBot v11 event JSON into an optional [`PhiliaEvent`].
 ///
-/// Heartbeat and non-disable lifecycle events return `Ok(None)`.
-/// Unsupported `notice` or `meta_event` types return an explicit error.
+/// Heartbeat, non-disable lifecycle events, and unknown/vendor-extended `notice`
+/// or `meta_event` subtypes return `Ok(None)`.
 pub async fn ob11_to_philia_event(
   api: &dyn PhiliaApi,
   data: &Value,
@@ -109,7 +109,7 @@ pub async fn ob11_to_philia_event(
 
   match post_type {
     "message" | "message_sent" => Ok(Some(convert_message(api, data, post_type).await?)),
-    "notice" => Ok(Some(convert_notice(api, data).await?)),
+    "notice" => convert_notice(api, data).await,
     "request" => Ok(Some(convert_request(api, data).await?)),
     "meta_event" => convert_meta_event(data),
     other => Err(PhiliaError::msg(format!("未知事件: {other}"))),
@@ -249,7 +249,7 @@ async fn resolve_member(api: &dyn PhiliaApi, gid: &str, uid: &str) -> GroupMembe
     })
 }
 
-async fn convert_notice(api: &dyn PhiliaApi, data: &Value) -> Result<PhiliaEvent> {
+async fn convert_notice(api: &dyn PhiliaApi, data: &Value) -> Result<Option<PhiliaEvent>> {
   let notice_type = data
     .get("notice_type")
     .and_then(Value::as_str)
@@ -309,7 +309,7 @@ async fn convert_notice(api: &dyn PhiliaApi, data: &Value) -> Result<PhiliaEvent
       if !self_id.is_empty() && user_id == self_id {
         ev.is_self = Some(true);
       }
-      Ok(ev)
+      Ok(Some(ev))
     }
     "group_recall" => {
       let op_mem = resolve_member(api, &group_id, &operator_id).await;
@@ -326,7 +326,7 @@ async fn convert_notice(api: &dyn PhiliaApi, data: &Value) -> Result<PhiliaEvent
       ev.operator = Some(op_mem);
       ev.target = Some(target_user);
       ev.group = Some(group);
-      Ok(ev)
+      Ok(Some(ev))
     }
     "group_increase" => {
       let user = resolve_user(api, &user_id).await;
@@ -336,7 +336,7 @@ async fn convert_notice(api: &dyn PhiliaApi, data: &Value) -> Result<PhiliaEvent
       ev.group = Some(group);
       ev.operator = Some(operator);
       ev.state = sub_type;
-      Ok(ev)
+      Ok(Some(ev))
     }
     "group_decrease" => {
       let user = resolve_user(api, &user_id).await;
@@ -346,7 +346,7 @@ async fn convert_notice(api: &dyn PhiliaApi, data: &Value) -> Result<PhiliaEvent
       ev.group = Some(group);
       ev.operator = Some(operator);
       ev.state = sub_type;
-      Ok(ev)
+      Ok(Some(ev))
     }
     "group_admin" => {
       let user = resolve_user(api, &user_id).await;
@@ -354,7 +354,7 @@ async fn convert_notice(api: &dyn PhiliaApi, data: &Value) -> Result<PhiliaEvent
       let mut ev = base("group_admin_change", user);
       ev.group = Some(group);
       ev.state = sub_type;
-      Ok(ev)
+      Ok(Some(ev))
     }
     "group_ban" => {
       let user = resolve_user(api, &user_id).await;
@@ -365,7 +365,7 @@ async fn convert_notice(api: &dyn PhiliaApi, data: &Value) -> Result<PhiliaEvent
       ev.operator = Some(operator);
       ev.state = sub_type;
       ev.change = data.get("duration").cloned();
-      Ok(ev)
+      Ok(Some(ev))
     }
     "group_upload" => {
       let user = resolve_user(api, &user_id).await;
@@ -388,7 +388,7 @@ async fn convert_notice(api: &dyn PhiliaApi, data: &Value) -> Result<PhiliaEvent
       let mut ev = base("group_file_upload", user);
       ev.group = Some(group);
       ev.file = Some(file_seg);
-      Ok(ev)
+      Ok(Some(ev))
     }
     "notify" if sub_type.as_deref() == Some("poke") => {
       let target_id = data
@@ -410,7 +410,7 @@ async fn convert_notice(api: &dyn PhiliaApi, data: &Value) -> Result<PhiliaEvent
       if !self_id.is_empty() && target_id == self_id {
         ev.is_self_target = Some(true);
       }
-      Ok(ev)
+      Ok(Some(ev))
     }
     "essence" => {
       let sender_id = data
@@ -426,7 +426,7 @@ async fn convert_notice(api: &dyn PhiliaApi, data: &Value) -> Result<PhiliaEvent
       ev.group = Some(group);
       ev.operator = Some(operator);
       ev.state = sub_type;
-      Ok(ev)
+      Ok(Some(ev))
     }
     "group_msg_emoji_like" => {
       let user = resolve_user(api, &user_id).await;
@@ -446,10 +446,11 @@ async fn convert_notice(api: &dyn PhiliaApi, data: &Value) -> Result<PhiliaEvent
         reaction_type: "emoji".into(),
         id: emoji_id,
       });
-      Ok(ev)
+      Ok(Some(ev))
     }
     other => {
-      Err(PhiliaError::msg(format!("暂不支持的 OneBot notice: {other}")).with_detail(data.clone()))
+      tracing::debug!(notice_type = other, sub_type = ?sub_type, "ignoring unsupported OneBot v11 notice subtype");
+      Ok(None)
     }
   }
 }
@@ -563,8 +564,12 @@ fn convert_meta_event(data: &Value) -> Result<Option<PhiliaEvent>> {
       }
       Ok(None)
     }
-    other => Err(
-      PhiliaError::msg(format!("暂不支持的 OneBot meta_event: {other}")).with_detail(data.clone()),
-    ),
+    other => {
+      tracing::debug!(
+        meta_event_type = other,
+        "ignoring unsupported OneBot v11 meta_event subtype"
+      );
+      Ok(None)
+    }
   }
 }

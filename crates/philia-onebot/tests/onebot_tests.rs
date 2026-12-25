@@ -816,10 +816,12 @@ async fn impl_event_conversions_and_explicit_unsupported_errors() {
       "user_id": 20002,
       "time": 102
   });
-  let err = ob11_to_philia_event(&mock, &unsupported_notice)
-    .await
-    .unwrap_err();
-  assert!(err.message.contains("暂不支持的 OneBot notice: lucky_king"));
+  assert!(
+    ob11_to_philia_event(&mock, &unsupported_notice)
+      .await
+      .unwrap()
+      .is_none()
+  );
 
   let heartbeat = json!({
       "post_type": "meta_event",
@@ -852,13 +854,11 @@ async fn impl_event_conversions_and_explicit_unsupported_errors() {
       "meta_event_type": "custom_meta",
       "time": 104
   });
-  let err = ob11_to_philia_event(&mock, &unsupported_meta)
-    .await
-    .unwrap_err();
   assert!(
-    err
-      .message
-      .contains("暂不支持的 OneBot meta_event: custom_meta")
+    ob11_to_philia_event(&mock, &unsupported_meta)
+      .await
+      .unwrap()
+      .is_none()
   );
 }
 

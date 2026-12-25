@@ -110,6 +110,36 @@ enum Commands {
     #[command(subcommand)]
     action: PluginCommands,
   },
+  /// Generate service manager unit definitions (e.g., systemd)
+  Service {
+    #[command(subcommand)]
+    action: ServiceCommands,
+  },
+}
+
+#[derive(Debug, Subcommand)]
+enum ServiceCommands {
+  /// Output a systemd service unit file for running a Philia workspace
+  Systemd {
+    /// Workspace root or project directory
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    /// Project directory to run (defaults to root)
+    #[arg(long)]
+    dir: Option<PathBuf>,
+    /// System user to run the service as
+    #[arg(long)]
+    user: Option<String>,
+    /// Override ExecStart binary path
+    #[arg(long)]
+    exec: Option<PathBuf>,
+    /// Service description
+    #[arg(long, default_value = "Philia Runtime Service")]
+    description: String,
+    /// RestartSec value in seconds
+    #[arg(long, default_value_t = 5)]
+    restart_sec: u32,
+  },
 }
 
 #[derive(Debug, Subcommand)]
@@ -392,6 +422,33 @@ async fn run_cli(cli: Cli) -> Result<()> {
           .ok_or_else(|| PhiliaError::msg(format!("plugin '{name}' not found")))?;
         remove_workspace_plugin(&pl)?;
         println!("Removed plugin '{}' ({})", pl.dir_name, pl.dir.display());
+        Ok(())
+      }
+    },
+    Some(Commands::Service { action }) => match action {
+      ServiceCommands::Systemd {
+        root,
+        dir,
+        user,
+        exec,
+        description,
+        restart_sec,
+      } => {
+        let work_dir = std::fs::canonicalize(&root).unwrap_or(root);
+        let run_dir = dir
+          .map(|d| std::fs::canonicalize(&d).unwrap_or(d))
+          .unwrap_or_else(|| work_dir.clone());
+        let exec_bin = exec
+          .or_else(|| std::env::current_exe().ok())
+          .unwrap_or_else(|| PathBuf::from("/usr/local/bin/philia-rs"));
+        let user_line = user.map(|u| format!("User={u}\n")).unwrap_or_default();
+        print!(
+          "[Unit]\nDescription={description}\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\n{user_line}WorkingDirectory={}\nExecStart={} run {} --root {}\nRestart=on-failure\nRestartSec={restart_sec}\nEnvironment=RUST_LOG=info\n\n[Install]\nWantedBy=multi-user.target\n",
+          work_dir.display(),
+          exec_bin.display(),
+          run_dir.display(),
+          work_dir.display(),
+        );
         Ok(())
       }
     },
