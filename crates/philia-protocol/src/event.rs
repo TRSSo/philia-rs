@@ -1,13 +1,22 @@
 use crate::types::{EventSubscription, PhiliaEvent};
 use philia_connect::RpcEndpoint;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tracing::error;
+
+/// Maximum number of recent published events retained for `resume_from_seq` replay.
+pub const EVENT_REPLAY_CAPACITY: usize = 256;
 
 #[derive(Clone)]
 struct SubscriptionEntry {
   endpoint: Arc<dyn RpcEndpoint>,
   subscription: EventSubscription,
+}
+
+#[derive(Default)]
+struct ReplayState {
+  next_seq: u64,
+  buffer: VecDeque<PhiliaEvent>,
 }
 
 /// Routes incoming [`PhiliaEvent`] values to subscribed [`RpcEndpoint`] listeners.
@@ -21,9 +30,11 @@ struct SubscriptionEntry {
 /// - Evaluates `uid` and `gid` [`philia_util::ModeMatch`] filters.
 /// - Prunes disconnected endpoints (`!endpoint.is_open()`) without skipping live listeners.
 /// - Isolates per-subscriber errors so one failure never blocks siblings.
+/// - Assigns monotonic sequence numbers and keeps a bounded 256-entry ring buffer for replay.
 #[derive(Clone, Default)]
 pub struct EventRouter {
   handles: Arc<Mutex<BTreeMap<String, Vec<SubscriptionEntry>>>>,
+  replay: Arc<Mutex<ReplayState>>,
 }
 
 impl EventRouter {
@@ -40,6 +51,34 @@ impl EventRouter {
       sub.scene = None;
     }
     sub
+  }
+
+  fn matches_subscription(sub: &EventSubscription, event: &PhiliaEvent) -> bool {
+    if sub.event_type != event.event_type {
+      return false;
+    }
+    if let Some(ref scene) = sub.scene
+      && !scene.is_empty()
+      && scene != &event.scene
+    {
+      return false;
+    }
+    if let Some(ref uid_match) = sub.uid
+      && !uid_match.matches(&event.user.id)
+    {
+      return false;
+    }
+    if let Some(ref gid_match) = sub.gid {
+      let matched = event
+        .group
+        .as_ref()
+        .map(|g| gid_match.matches(&g.id))
+        .unwrap_or(false);
+      if !matched {
+        return false;
+      }
+    }
+    true
   }
 
   fn collect_for_endpoint(
@@ -60,6 +99,38 @@ impl EventRouter {
   pub fn list(&self, endpoint_id: &str) -> Vec<EventSubscription> {
     let map = self.handles.lock().unwrap_or_else(|e| e.into_inner());
     Self::collect_for_endpoint(&map, endpoint_id)
+  }
+
+  pub fn latest_seq(&self) -> u64 {
+    self
+      .replay
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .next_seq
+  }
+
+  /// Return buffered events with `seq > since_seq` matching any subscription in `subs`.
+  pub fn replay_since(
+    &self,
+    since_seq: u64,
+    subs: &[EventSubscription],
+  ) -> Vec<(String, PhiliaEvent)> {
+    let state = self.replay.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    for ev in &state.buffer {
+      let Some(seq) = ev.seq else {
+        continue;
+      };
+      if seq <= since_seq {
+        continue;
+      }
+      for sub in subs {
+        if Self::matches_subscription(sub, ev) {
+          out.push((sub.handle.clone(), ev.clone()));
+        }
+      }
+    }
+    out
   }
 
   pub fn receive(
@@ -86,6 +157,52 @@ impl EventRouter {
     Self::collect_for_endpoint(&map, endpoint_id)
   }
 
+  /// Register subscriptions and return both the active subscriptions and any buffered
+  /// events with `seq > resume_from_seq` matching those subscriptions.
+  pub fn receive_with_resume(
+    &self,
+    subs: Vec<EventSubscription>,
+    endpoint: Arc<dyn RpcEndpoint>,
+    resume_from_seq: Option<u64>,
+  ) -> (Vec<EventSubscription>, Vec<(String, PhiliaEvent)>) {
+    let list = self.receive(subs, endpoint);
+    let missed = match resume_from_seq {
+      Some(since) => self.replay_since(since, &list),
+      None => Vec::new(),
+    };
+    (list, missed)
+  }
+
+  /// Replay missed events (`seq > resume_from_seq`) matching `subs` to `endpoint`.
+  pub async fn replay_missed(
+    &self,
+    since_seq: u64,
+    subs: &[EventSubscription],
+    endpoint: Arc<dyn RpcEndpoint>,
+  ) {
+    let missed = self.replay_since(since_seq, subs);
+    for (handle, ev) in missed {
+      if !endpoint.is_open() {
+        break;
+      }
+      let payload = match serde_json::to_value(&ev) {
+        Ok(v) => v,
+        Err(err) => {
+          error!(event_id = %ev.id, error = %err, "failed to serialize replayed event");
+          continue;
+        }
+      };
+      if let Err(err) = endpoint.request_raw(&handle, payload).await {
+        error!(
+          endpoint_id = %endpoint.id(),
+          handle = %handle,
+          error = %err,
+          "replayed event handler returned error"
+        );
+      }
+    }
+  }
+
   pub fn unreceive(
     &self,
     subs: Vec<EventSubscription>,
@@ -106,8 +223,31 @@ impl EventRouter {
   }
 
   pub async fn publish(&self, event: &PhiliaEvent) {
-    let wildcard_key = Self::bucket_key(&event.event_type, None);
-    let specific_key = Self::bucket_key(&event.event_type, Some(&event.scene));
+    let mut stamped = event.clone();
+    {
+      let mut state = self.replay.lock().unwrap_or_else(|e| e.into_inner());
+      let seq = match stamped.seq {
+        Some(existing) if existing > 0 => {
+          if existing > state.next_seq {
+            state.next_seq = existing;
+          }
+          existing
+        }
+        _ => {
+          state.next_seq += 1;
+          stamped.seq = Some(state.next_seq);
+          state.next_seq
+        }
+      };
+      let _ = seq;
+      state.buffer.push_back(stamped.clone());
+      while state.buffer.len() > EVENT_REPLAY_CAPACITY {
+        state.buffer.pop_front();
+      }
+    }
+
+    let wildcard_key = Self::bucket_key(&stamped.event_type, None);
+    let specific_key = Self::bucket_key(&stamped.event_type, Some(&stamped.scene));
     let keys: Vec<String> = if wildcard_key == specific_key {
       vec![wildcard_key]
     } else {
@@ -123,12 +263,12 @@ impl EventRouter {
           entries.retain(|e| e.endpoint.is_open());
           for entry in entries.iter() {
             if let Some(ref uid_match) = entry.subscription.uid
-              && !uid_match.matches(&event.user.id)
+              && !uid_match.matches(&stamped.user.id)
             {
               continue;
             }
             if let Some(ref gid_match) = entry.subscription.gid {
-              let matched = event
+              let matched = stamped
                 .group
                 .as_ref()
                 .map(|g| gid_match.matches(&g.id))
@@ -157,10 +297,10 @@ impl EventRouter {
       return;
     }
 
-    let payload = match serde_json::to_value(event) {
+    let payload = match serde_json::to_value(&stamped) {
       Ok(v) => v,
       Err(err) => {
-        error!(event_id = %event.id, error = %err, "failed to serialize event");
+        error!(event_id = %stamped.id, error = %err, "failed to serialize event");
         return;
       }
     };

@@ -24,10 +24,11 @@ pub use elements::{
   Forwardable, MarkdownConfig, OicqButton, OicqElement, segment,
 };
 pub use event::{
-  FriendPokeEvent, FriendRecallEvent, FriendRequestEvent, GroupAdminEvent,
-  GroupMemberDecreaseEvent, GroupMemberIncreaseEvent, GroupMuteEvent, GroupPokeEvent,
-  GroupRecallEvent, GroupRequestEvent, OicqEvent, OicqEventEmitter, SystemEvent, event_keys,
-  from_philia_event,
+  FriendFileEvent, FriendPokeEvent, FriendRecallEvent, FriendRequestEvent, GroupAdminEvent,
+  GroupEssenceEvent, GroupFileEvent, GroupInfoChangeEvent, GroupMemberDecreaseEvent,
+  GroupMemberIncreaseEvent, GroupMemberInfoChangeEvent, GroupMuteEvent, GroupPokeEvent,
+  GroupRecallEvent, GroupRequestEvent, MessageReactionEvent, OicqEvent, OicqEventEmitter,
+  SystemEvent, event_keys, from_philia_event,
 };
 pub use face::{FACE_MAP, FaceMeta, POKE_MAP, face_meta, face_name, poke_name};
 pub use message::{GroupMessage, MessageRet, OicqMessage, PrivateMessage, SenderInfo};

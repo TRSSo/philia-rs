@@ -124,6 +124,63 @@ pub struct GroupMuteEvent {
   pub duration: i64,
 }
 
+/// Friend file upload notice event.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FriendFileEvent {
+  pub user_id: String,
+  pub file_id: String,
+  pub name: String,
+  pub url: String,
+  pub size: Option<u64>,
+}
+
+/// Group file upload notice event.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GroupFileEvent {
+  pub group_id: String,
+  pub user_id: String,
+  pub file_id: String,
+  pub name: String,
+  pub url: String,
+  pub size: Option<u64>,
+}
+
+/// Group essence message add/del notice event.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GroupEssenceEvent {
+  pub group_id: String,
+  pub user_id: String,
+  pub operator_id: String,
+  pub message_id: String,
+  pub set: bool,
+}
+
+/// Message reaction add/del notice event (friend or group).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MessageReactionEvent {
+  pub group_id: Option<String>,
+  pub user_id: String,
+  pub message_id: String,
+  pub reaction_id: String,
+  pub set: bool,
+}
+
+/// Group info change notice event.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GroupInfoChangeEvent {
+  pub group_id: String,
+  pub user_id: String,
+  pub change: Option<serde_json::Value>,
+}
+
+/// Group member info change notice event.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GroupMemberInfoChangeEvent {
+  pub group_id: String,
+  pub user_id: String,
+  pub change: Option<serde_json::Value>,
+}
+
 /// System event payload for online / offline / error notifications.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SystemEvent {
@@ -142,6 +199,13 @@ pub enum OicqEvent {
   GroupRecall(GroupRecallEvent),
   FriendPoke(FriendPokeEvent),
   GroupPoke(GroupPokeEvent),
+  FriendFile(FriendFileEvent),
+  GroupFile(GroupFileEvent),
+  GroupEssence(GroupEssenceEvent),
+  FriendReaction(MessageReactionEvent),
+  GroupReaction(MessageReactionEvent),
+  GroupInfoChange(GroupInfoChangeEvent),
+  GroupMemberInfoChange(GroupMemberInfoChangeEvent),
   GroupMemberIncrease(GroupMemberIncreaseEvent),
   GroupMemberDecrease(GroupMemberDecreaseEvent),
   GroupAdmin(GroupAdminEvent),
@@ -161,6 +225,13 @@ impl OicqEvent {
       Self::GroupRecall(_) => "notice.group.recall".to_string(),
       Self::FriendPoke(_) => "notice.friend.poke".to_string(),
       Self::GroupPoke(_) => "notice.group.poke".to_string(),
+      Self::FriendFile(_) => "notice.friend.file".to_string(),
+      Self::GroupFile(_) => "notice.group.file".to_string(),
+      Self::GroupEssence(_) => "notice.group.essence".to_string(),
+      Self::FriendReaction(_) => "notice.friend.reaction".to_string(),
+      Self::GroupReaction(_) => "notice.group.reaction".to_string(),
+      Self::GroupInfoChange(_) => "notice.group.info".to_string(),
+      Self::GroupMemberInfoChange(_) => "notice.group.member_info".to_string(),
       Self::GroupMemberIncrease(_) => "notice.group.increase".to_string(),
       Self::GroupMemberDecrease(_) => "notice.group.decrease".to_string(),
       Self::GroupAdmin(_) => "notice.group.admin".to_string(),
@@ -395,6 +466,122 @@ pub async fn from_philia_event(
         duration,
       }))
     }
+    ("notice", "bot_offline") => {
+      let reason = event
+        .reason
+        .clone()
+        .or_else(|| event.summary.clone())
+        .unwrap_or_default();
+      let is_kickoff =
+        event.state.as_deref() == Some("kickoff") || reason.to_lowercase().contains("kick");
+      let key = if is_kickoff {
+        "system.offline.kickoff".to_string()
+      } else {
+        "system.offline.network".to_string()
+      };
+      Some(OicqEvent::System(SystemEvent {
+        key,
+        message: reason,
+      }))
+    }
+    ("notice", "user_file_upload") => {
+      let file = event.file.as_ref();
+      Some(OicqEvent::FriendFile(FriendFileEvent {
+        user_id: event.user.id.clone(),
+        file_id: file.and_then(|f| f.id.clone()).unwrap_or_default(),
+        name: file.map(|f| f.name.clone()).unwrap_or_default(),
+        url: file.and_then(|f| f.url.clone()).unwrap_or_default(),
+        size: file.and_then(|f| f.size),
+      }))
+    }
+    ("notice", "group_file_upload") => {
+      let file = event.file.as_ref();
+      Some(OicqEvent::GroupFile(GroupFileEvent {
+        group_id: event
+          .group
+          .as_ref()
+          .map(|g| g.id.clone())
+          .unwrap_or_default(),
+        user_id: event.user.id.clone(),
+        file_id: file.and_then(|f| f.id.clone()).unwrap_or_default(),
+        name: file.map(|f| f.name.clone()).unwrap_or_default(),
+        url: file.and_then(|f| f.url.clone()).unwrap_or_default(),
+        size: file.and_then(|f| f.size),
+      }))
+    }
+    ("notice", "group_essence_message_add") | ("notice", "group_essence_message_del") => {
+      let set = event.scene == "group_essence_message_add";
+      let operator_id = event
+        .operator
+        .as_ref()
+        .map(|o| o.id.clone())
+        .unwrap_or_else(|| event.user.id.clone());
+      Some(OicqEvent::GroupEssence(GroupEssenceEvent {
+        group_id: event
+          .group
+          .as_ref()
+          .map(|g| g.id.clone())
+          .unwrap_or_default(),
+        user_id: event
+          .target
+          .as_ref()
+          .map(|t| t.id.clone())
+          .unwrap_or_else(|| event.user.id.clone()),
+        operator_id,
+        message_id: event.message_id.clone().unwrap_or_default(),
+        set,
+      }))
+    }
+    ("notice", "user_message_reaction_add") | ("notice", "user_message_reaction_del") => {
+      let set = event.scene == "user_message_reaction_add";
+      let reaction_id = event
+        .reaction
+        .as_ref()
+        .map(|r| r.id.clone())
+        .unwrap_or_default();
+      Some(OicqEvent::FriendReaction(MessageReactionEvent {
+        group_id: None,
+        user_id: event.user.id.clone(),
+        message_id: event.message_id.clone().unwrap_or_default(),
+        reaction_id,
+        set,
+      }))
+    }
+    ("notice", "group_message_reaction_add") | ("notice", "group_message_reaction_del") => {
+      let set = event.scene == "group_message_reaction_add";
+      let reaction_id = event
+        .reaction
+        .as_ref()
+        .map(|r| r.id.clone())
+        .unwrap_or_default();
+      Some(OicqEvent::GroupReaction(MessageReactionEvent {
+        group_id: event.group.as_ref().map(|g| g.id.clone()),
+        user_id: event.user.id.clone(),
+        message_id: event.message_id.clone().unwrap_or_default(),
+        reaction_id,
+        set,
+      }))
+    }
+    ("notice", "group_info") => Some(OicqEvent::GroupInfoChange(GroupInfoChangeEvent {
+      group_id: event
+        .group
+        .as_ref()
+        .map(|g| g.id.clone())
+        .unwrap_or_default(),
+      user_id: event.user.id.clone(),
+      change: event.change.clone(),
+    })),
+    ("notice", "group_member_info") => Some(OicqEvent::GroupMemberInfoChange(
+      GroupMemberInfoChangeEvent {
+        group_id: event
+          .group
+          .as_ref()
+          .map(|g| g.id.clone())
+          .unwrap_or_default(),
+        user_id: event.user.id.clone(),
+        change: event.change.clone(),
+      },
+    )),
     _ => None,
   }
 }
