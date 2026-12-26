@@ -89,12 +89,11 @@ jobs:
           path: assets
           merge-multiple: true
 
-      - name: Verify all platform release binaries exist and generate SHA-256 checksums
+      - name: Verify all platform release binaries exist and generate SHA-512 checksums
         working-directory: assets
         run: |
           test -n "$(ls -A .)" || { echo "No release assets downloaded" >&2; exit 1; }
-          sha256sum philia-rs-* > sha256sums.txt
-          cat sha256sums.txt
+          sha512sum philia-rs-* | tee sha512sums.txt
           ls -la .
 
       - name: Publish to GitHub Release
