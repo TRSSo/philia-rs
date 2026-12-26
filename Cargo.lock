@@ -972,6 +972,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
  "tokio",
  "tracing",
  "ulid",
@@ -1016,6 +1017,7 @@ dependencies = [
 name = "philia-rs"
 version = "0.0.4"
 dependencies = [
+ "axum",
  "clap",
  "futures-util",
  "philia-connect",

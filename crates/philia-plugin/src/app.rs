@@ -124,19 +124,22 @@ impl PluginAppHost {
       let mws = self.manager.active_middlewares();
       let cmds = self.manager.active_commands();
       let evs = self.manager.active_events();
+      let policies = self.manager.policy_snapshot();
       self
         .dispatcher
-        .dispatch(event, &base, &mws, &cmds, &evs)
+        .dispatch_with_policies(event, &base, &mws, &cmds, &evs, &policies)
         .await
     } else {
+      let policies = self.manager.policy_snapshot();
       self
         .dispatcher
-        .dispatch(
+        .dispatch_with_policies(
           event,
           &base,
           &self.manager.middlewares,
           &self.manager.commands,
           &self.manager.events,
+          &policies,
         )
         .await
     }

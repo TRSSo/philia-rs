@@ -1,22 +1,150 @@
+use std::collections::BTreeMap;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use philia_protocol::types::{MessageSegment, PhiliaApi, PhiliaEvent, SelfInfo, SendMsgResponse};
 use philia_util::{PhiliaError, Result};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
 use tokio::sync::{Mutex, oneshot};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub type HookHandler = Arc<dyn Fn(PluginContext) -> BoxFuture<'static, Result<bool>> + Send + Sync>;
 
+/// Lightweight atomic JSON key-value store backed by a file inside a plugin's `data_dir`.
+#[derive(Clone, Debug)]
+pub struct KvStore {
+  path: Option<PathBuf>,
+  data: Arc<RwLock<BTreeMap<String, Value>>>,
+}
+
+impl Default for KvStore {
+  fn default() -> Self {
+    Self::in_memory()
+  }
+}
+
+impl KvStore {
+  /// Create an in-memory KV store (useful in tests or ephemeral runs).
+  pub fn in_memory() -> Self {
+    Self {
+      path: None,
+      data: Arc::new(RwLock::new(BTreeMap::new())),
+    }
+  }
+
+  /// Open or create a file-backed atomic JSON KV store at `path`.
+  pub fn open(path: impl Into<PathBuf>) -> Self {
+    let path = path.into();
+    let initial = if path.is_file() {
+      std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<BTreeMap<String, Value>>(&s).ok())
+        .unwrap_or_default()
+    } else {
+      BTreeMap::new()
+    };
+    Self {
+      path: Some(path),
+      data: Arc::new(RwLock::new(initial)),
+    }
+  }
+
+  pub fn path(&self) -> Option<&Path> {
+    self.path.as_deref()
+  }
+
+  pub fn get(&self, key: &str) -> Option<Value> {
+    self.data.read().ok().and_then(|m| m.get(key).cloned())
+  }
+
+  pub fn get_as<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+    match self.get(key) {
+      Some(val) => serde_json::from_value(val)
+        .map(Some)
+        .map_err(|e| PhiliaError::msg(format!("KvStore decode error for '{key}': {e}"))),
+      None => Ok(None),
+    }
+  }
+
+  pub fn set(&self, key: impl Into<String>, value: Value) -> Result<()> {
+    let snapshot = {
+      let mut m = self
+        .data
+        .write()
+        .map_err(|_| PhiliaError::msg("KvStore lock poisoned"))?;
+      m.insert(key.into(), value);
+      m.clone()
+    };
+    self.persist(&snapshot)
+  }
+
+  pub fn delete(&self, key: &str) -> Result<bool> {
+    let (removed, snapshot) = {
+      let mut m = self
+        .data
+        .write()
+        .map_err(|_| PhiliaError::msg("KvStore lock poisoned"))?;
+      let removed = m.remove(key).is_some();
+      (removed, m.clone())
+    };
+    if removed {
+      self.persist(&snapshot)?;
+    }
+    Ok(removed)
+  }
+
+  pub fn keys(&self) -> Vec<String> {
+    self
+      .data
+      .read()
+      .map(|m| m.keys().cloned().collect())
+      .unwrap_or_default()
+  }
+
+  fn persist(&self, snapshot: &BTreeMap<String, Value>) -> Result<()> {
+    let Some(ref path) = self.path else {
+      return Ok(());
+    };
+    if let Some(parent) = path.parent()
+      && !parent.as_os_str().is_empty()
+    {
+      std::fs::create_dir_all(parent).map_err(|e| {
+        PhiliaError::msg(format!("failed to create KV dir {}: {e}", parent.display()))
+      })?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let json = serde_json::to_string_pretty(snapshot)
+      .map_err(|e| PhiliaError::msg(format!("failed to encode KV store: {e}")))?;
+    std::fs::write(&tmp, json).map_err(|e| {
+      PhiliaError::msg(format!(
+        "failed to write KV temp file {}: {e}",
+        tmp.display()
+      ))
+    })?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+      PhiliaError::msg(format!(
+        "failed to persist KV store {}: {e}",
+        path.display()
+      ))
+    })?;
+    Ok(())
+  }
+}
+
 #[derive(Clone)]
 pub struct BaseContext {
   pub client_id: String,
   pub api: Arc<dyn PhiliaApi>,
   pub self_info: SelfInfo,
+  pub data_dir: PathBuf,
+  pub plugin_config: Value,
+  pub kv: Arc<KvStore>,
 }
 
 impl BaseContext {
@@ -25,18 +153,64 @@ impl BaseContext {
       client_id: client_id.into(),
       api,
       self_info,
+      data_dir: PathBuf::new(),
+      plugin_config: Value::Null,
+      kv: Arc::new(KvStore::in_memory()),
     }
+  }
+
+  pub fn with_data_dir(mut self, data_dir: impl Into<PathBuf>) -> Self {
+    let dir = data_dir.into();
+    self.kv = Arc::new(KvStore::open(dir.join("kv.json")));
+    self.data_dir = dir;
+    self
+  }
+
+  pub fn with_plugin_config(mut self, config: Value) -> Self {
+    self.plugin_config = config;
+    self
   }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct GlobalContext {
   pub clients: Arc<Mutex<std::collections::HashMap<String, BaseContext>>>,
+  pub data_dir: PathBuf,
+  pub plugin_config: Value,
+  pub kv: Arc<KvStore>,
+}
+
+impl Default for GlobalContext {
+  fn default() -> Self {
+    Self {
+      clients: Arc::new(Mutex::new(std::collections::HashMap::new())),
+      data_dir: PathBuf::new(),
+      plugin_config: Value::Null,
+      kv: Arc::new(KvStore::in_memory()),
+    }
+  }
 }
 
 impl GlobalContext {
   pub fn new() -> Self {
     Self::default()
+  }
+
+  pub fn with_data_dir(mut self, data_dir: impl Into<PathBuf>) -> Self {
+    let dir = data_dir.into();
+    self.kv = Arc::new(KvStore::open(dir.join("kv.json")));
+    self.data_dir = dir;
+    self
+  }
+
+  pub fn with_plugin_config(mut self, config: Value) -> Self {
+    self.plugin_config = config;
+    self
+  }
+
+  pub fn config_as<T: DeserializeOwned>(&self) -> Result<T> {
+    serde_json::from_value(self.plugin_config.clone())
+      .map_err(|e| PhiliaError::msg(format!("failed to decode plugin_config: {e}")))
   }
 
   pub async fn client_ids(&self) -> Vec<String> {
@@ -270,6 +444,9 @@ pub struct PluginContext {
   pub self_info: SelfInfo,
   pub api: Arc<dyn PhiliaApi>,
   pub hooks: Arc<HookRegistry>,
+  pub data_dir: PathBuf,
+  pub plugin_config: Value,
+  pub kv: Arc<KvStore>,
 }
 
 impl PluginContext {
@@ -286,6 +463,9 @@ impl PluginContext {
       self_info,
       api,
       hooks,
+      data_dir: PathBuf::new(),
+      plugin_config: Value::Null,
+      kv: Arc::new(KvStore::in_memory()),
     }
   }
 
@@ -295,13 +475,21 @@ impl PluginContext {
     base: &BaseContext,
     hooks: Arc<HookRegistry>,
   ) -> Self {
-    Self::new(
+    Self {
       event,
-      plugin_name,
-      base.self_info.clone(),
-      Arc::clone(&base.api),
+      plugin_name: plugin_name.into(),
+      self_info: base.self_info.clone(),
+      api: Arc::clone(&base.api),
       hooks,
-    )
+      data_dir: base.data_dir.clone(),
+      plugin_config: base.plugin_config.clone(),
+      kv: Arc::clone(&base.kv),
+    }
+  }
+
+  pub fn config_as<T: DeserializeOwned>(&self) -> Result<T> {
+    serde_json::from_value(self.plugin_config.clone())
+      .map_err(|e| PhiliaError::msg(format!("failed to decode plugin_config: {e}")))
   }
 
   pub fn default_hook_opts(&self) -> HookOptions {

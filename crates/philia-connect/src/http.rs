@@ -1,5 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -8,18 +10,32 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
+use futures_util::stream;
 use philia_util::{PhiliaError, Result, new_ulid};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, broadcast, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, info};
 
 use crate::RpcEndpoint;
 use crate::encoder::{Codec, compress_by_name, decompress_by_name, is_supported_compression};
 use crate::handle::HandleMap;
-use crate::protocol::ErrorData;
+use crate::protocol::{ErrorData, constant_time_eq};
+
+pub const DEFAULT_SSE_CHANNEL_CAPACITY: usize = 256;
+pub const DEFAULT_SSE_HISTORY_CAPACITY: usize = 512;
+
+/// Server-Sent Event pushed to subscribers of `GET <base_path>/events`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SseEvent {
+  pub seq: u64,
+  pub event: String,
+  pub data: Value,
+}
 
 pub const MSGPACK_MIME: &str = "application/vnd.msgpack";
 pub const JSON_MIME: &str = "application/json";
@@ -72,6 +88,7 @@ struct ParsedQuery {
   id: Option<String>,
   is_async: bool,
   access_token: Option<String>,
+  resume_from_seq: Option<u64>,
 }
 
 fn parse_query_params(query: Option<&str>) -> ParsedQuery {
@@ -80,11 +97,13 @@ fn parse_query_params(query: Option<&str>) -> ParsedQuery {
       id: None,
       is_async: false,
       access_token: None,
+      resume_from_seq: None,
     };
   };
   let mut id = None;
   let mut is_async = false;
   let mut access_token = None;
+  let mut resume_from_seq = None;
   for pair in q.split('&') {
     if pair.is_empty() {
       continue;
@@ -97,6 +116,7 @@ fn parse_query_params(query: Option<&str>) -> ParsedQuery {
       "async" => is_async = true,
       "id" => id = val.map(ToOwned::to_owned),
       "access_token" => access_token = val.map(ToOwned::to_owned),
+      "resume_from_seq" => resume_from_seq = val.and_then(|v| v.parse::<u64>().ok()),
       _ => {}
     }
   }
@@ -104,6 +124,7 @@ fn parse_query_params(query: Option<&str>) -> ParsedQuery {
     id,
     is_async,
     access_token,
+    resume_from_seq,
   }
 }
 
@@ -134,11 +155,11 @@ fn check_authorized(
       .or_else(|| trimmed.strip_prefix("bearer "))
       .map(str::trim)
       .unwrap_or(trimmed);
-    if token == expected {
+    if constant_time_eq(token, expected) {
       return true;
     }
   }
-  query_token.is_some_and(|t| t == expected)
+  query_token.is_some_and(|t| constant_time_eq(t, expected))
 }
 
 #[derive(Clone)]
@@ -165,6 +186,9 @@ struct HttpServerState {
   access_token: Option<String>,
   results: Mutex<HashMap<String, CachedEntry>>,
   pending: Mutex<HashMap<String, Arc<Mutex<PendingEntry>>>>,
+  event_tx: broadcast::Sender<SseEvent>,
+  event_seq: Arc<AtomicU64>,
+  event_history: Arc<Mutex<VecDeque<SseEvent>>>,
 }
 
 impl HttpServerState {
@@ -305,6 +329,9 @@ async fn handle_http_rpc(
     raw_path
   };
   let rpc_method = stripped_path.trim_start_matches('/').to_string();
+  if method == Method::GET && rpc_method == "events" {
+    return handle_sse_events(state, headers, query.resume_from_seq);
+  }
   let req_id = query.id;
   let is_async = query.is_async;
 
@@ -455,14 +482,118 @@ async fn handle_http_rpc(
   }
 }
 
+fn handle_sse_events(
+  state: Arc<HttpServerState>,
+  headers: HeaderMap,
+  query_resume_seq: Option<u64>,
+) -> Response {
+  let last_event_id = headers
+    .get("last-event-id")
+    .and_then(|v| v.to_str().ok())
+    .and_then(|s| s.trim().parse::<u64>().ok())
+    .or(query_resume_seq);
+
+  let rx = state.event_tx.subscribe();
+  let (mut initial_queue, resync_needed): (VecDeque<Event>, bool) = {
+    let history = state.event_history.lock().expect("sse history poisoned");
+    let mut queue = VecDeque::new();
+    let mut need_resync = false;
+    if let Some(cursor) = last_event_id {
+      if let Some(oldest) = history.front()
+        && cursor + 1 < oldest.seq
+      {
+        need_resync = true;
+      }
+      for ev in history.iter().filter(|e| e.seq > cursor) {
+        if let Ok(json_str) = serde_json::to_string(&ev.data) {
+          queue.push_back(
+            Event::default()
+              .id(ev.seq.to_string())
+              .event(ev.event.clone())
+              .data(json_str),
+          );
+        }
+      }
+    }
+    (queue, need_resync)
+  };
+
+  if resync_needed {
+    let latest_seq = state.event_seq.load(Ordering::SeqCst);
+    let payload = serde_json::json!({
+      "reason": "cursor_expired",
+      "latest_seq": latest_seq,
+    });
+    initial_queue.push_front(
+      Event::default()
+        .id(latest_seq.to_string())
+        .event("resync")
+        .data(payload.to_string()),
+    );
+  }
+
+  let sse_stream = stream::unfold(
+    (initial_queue, rx, Arc::clone(&state.event_seq)),
+    |(mut pending, mut rx, seq_counter)| async move {
+      if let Some(ev) = pending.pop_front() {
+        return Some((Ok::<Event, Infallible>(ev), (pending, rx, seq_counter)));
+      }
+      match rx.recv().await {
+        Ok(ev) => {
+          let data_str = serde_json::to_string(&ev.data).unwrap_or_else(|_| "null".to_string());
+          let sse_ev = Event::default()
+            .id(ev.seq.to_string())
+            .event(ev.event)
+            .data(data_str);
+          Some((Ok::<Event, Infallible>(sse_ev), (pending, rx, seq_counter)))
+        }
+        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+          let latest_seq = seq_counter.load(Ordering::SeqCst);
+          let payload = serde_json::json!({
+            "reason": "lagged",
+            "skipped": skipped,
+            "latest_seq": latest_seq,
+          });
+          let sse_ev = Event::default()
+            .id(latest_seq.to_string())
+            .event("resync")
+            .data(payload.to_string());
+          Some((Ok::<Event, Infallible>(sse_ev), (pending, rx, seq_counter)))
+        }
+        Err(broadcast::error::RecvError::Closed) => None,
+      }
+    },
+  );
+
+  let mut resp = Sse::new(sse_stream)
+    .keep_alive(
+      KeepAlive::new()
+        .interval(Duration::from_secs(15))
+        .text("keep-alive"),
+    )
+    .into_response();
+  resp
+    .headers_mut()
+    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+  resp.headers_mut().insert(
+    header::HeaderName::from_static("x-accel-buffering"),
+    HeaderValue::from_static("no"),
+  );
+  resp
+}
+
 /// HTTP RPC server built on `axum` supporting JSON, MsgPack, gzip, zstd,
 /// optional path prefix & Bearer `access_token`, `202 Accepted` async polling,
-/// shared in-flight execution by `id`, and idle cache expiry.
+/// shared in-flight execution by `id`, idle cache expiry, and SSE server-push (`GET /events`).
 pub struct HttpRpcServer {
   handle: Arc<HandleMap>,
   idle_ttl: Duration,
   base_path: Option<String>,
   access_token: Option<String>,
+  event_tx: broadcast::Sender<SseEvent>,
+  event_seq: Arc<AtomicU64>,
+  event_history: Arc<Mutex<VecDeque<SseEvent>>>,
+  history_cap: usize,
   shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
   task: Mutex<Option<JoinHandle<()>>>,
   local_addr: Mutex<Option<SocketAddr>>,
@@ -470,11 +601,18 @@ pub struct HttpRpcServer {
 
 impl HttpRpcServer {
   pub fn new(handle: HandleMap, idle_ttl: Duration) -> Self {
+    let (event_tx, _) = broadcast::channel(DEFAULT_SSE_CHANNEL_CAPACITY);
     Self {
       handle: Arc::new(handle),
       idle_ttl,
       base_path: None,
       access_token: None,
+      event_tx,
+      event_seq: Arc::new(AtomicU64::new(0)),
+      event_history: Arc::new(Mutex::new(VecDeque::with_capacity(
+        DEFAULT_SSE_HISTORY_CAPACITY,
+      ))),
+      history_cap: DEFAULT_SSE_HISTORY_CAPACITY,
       shutdown_tx: Mutex::new(None),
       task: Mutex::new(None),
       local_addr: Mutex::new(None),
@@ -494,6 +632,31 @@ impl HttpRpcServer {
   pub fn with_access_token(mut self, token: Option<impl Into<String>>) -> Self {
     self.access_token = token.map(Into::into).filter(|s| !s.is_empty());
     self
+  }
+
+  /// Publish a named event (e.g. `receiveEvent`, `followLog`, `followPackets`, `notice`)
+  /// to all connected SSE subscribers and append it to the bounded replay buffer.
+  pub fn publish_event(&self, event: impl Into<String>, data: Value) -> u64 {
+    let seq = self.event_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let sse_ev = SseEvent {
+      seq,
+      event: event.into(),
+      data,
+    };
+    {
+      let mut history = self.event_history.lock().expect("sse history poisoned");
+      while history.len() >= self.history_cap {
+        history.pop_front();
+      }
+      history.push_back(sse_ev.clone());
+    }
+    let _ = self.event_tx.send(sse_ev);
+    seq
+  }
+
+  /// Number of currently subscribed SSE receivers.
+  pub fn subscriber_count(&self) -> usize {
+    self.event_tx.receiver_count()
   }
 
   pub fn local_addr(&self) -> Option<SocketAddr> {
@@ -516,6 +679,9 @@ impl HttpRpcServer {
       access_token: self.access_token.clone(),
       results: Mutex::new(HashMap::new()),
       pending: Mutex::new(HashMap::new()),
+      event_tx: self.event_tx.clone(),
+      event_seq: Arc::clone(&self.event_seq),
+      event_history: Arc::clone(&self.event_history),
     });
 
     let app = Router::new().fallback(handle_http_rpc).with_state(state);

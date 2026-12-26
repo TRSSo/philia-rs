@@ -4,7 +4,8 @@ use crate::app::event::philia_to_ob11_event;
 use crate::app::message::{ob11_to_philia, parse_file_value};
 use crate::types::{Ob11Message, value_as_i64, value_as_string};
 use philia_protocol::{
-  FileDataKind, ForwardNode, GroupInfo, GroupMemberInfo, MemberRole, PhiliaApi, UserInfo,
+  FileDataKind, ForwardNode, GroupInfo, GroupMemberInfo, MemberRole, MessageSegment, PhiliaApi,
+  UserInfo,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -128,18 +129,50 @@ fn parse_ob11_message(params: &Value) -> Result<Ob11Message, ActionError> {
     .map_err(|e| ActionError::failed(format!("无效的 message 字段: {e}")))
 }
 
+const MAX_FORWARD_DEPTH: usize = 4;
+
 fn parse_forward_nodes(params: &Value) -> Result<Vec<ForwardNode>, ActionError> {
   let raw_nodes = params
     .get("messages")
     .and_then(Value::as_array)
     .ok_or_else(|| ActionError::failed("缺少参数: messages"))?;
+  Ok(parse_forward_nodes_inner(raw_nodes, 0))
+}
+
+fn parse_forward_nodes_inner(raw_nodes: &[Value], depth: usize) -> Vec<ForwardNode> {
   let mut nodes = Vec::with_capacity(raw_nodes.len());
   for item in raw_nodes {
     let data = item.get("data").unwrap_or(item);
     let content_val = data.get("content").cloned().unwrap_or(Value::Null);
-    let ob_msg = serde_json::from_value::<Ob11Message>(content_val)
-      .unwrap_or_else(|_| Ob11Message::Array(Vec::new()));
-    let (philia_segs, summary) = ob11_to_philia(&ob_msg);
+
+    let (philia_segs, summary) = if let Some(ref_id) = data.get("id").and_then(value_as_string)
+      && content_val.is_null()
+    {
+      (
+        vec![MessageSegment::forward_id(ref_id.clone())],
+        format!("[合并转发: {ref_id}]"),
+      )
+    } else if let Some(arr) = content_val.as_array()
+      && arr
+        .iter()
+        .any(|el| el.get("type").and_then(Value::as_str) == Some("node"))
+    {
+      if depth < MAX_FORWARD_DEPTH {
+        let nested = parse_forward_nodes_inner(arr, depth + 1);
+        let summary = format!("[合并转发: {}条]", nested.len());
+        (vec![MessageSegment::forward_nodes(nested)], summary)
+      } else {
+        (
+          vec![MessageSegment::text("[合并转发]")],
+          "[合并转发]".into(),
+        )
+      }
+    } else {
+      let ob_msg = serde_json::from_value::<Ob11Message>(content_val)
+        .unwrap_or_else(|_| Ob11Message::Array(Vec::new()));
+      ob11_to_philia(&ob_msg)
+    };
+
     let uid = data
       .get("user_id")
       .or_else(|| data.get("uin"))
@@ -168,7 +201,7 @@ fn parse_forward_nodes(params: &Value) -> Result<Vec<ForwardNode>, ActionError> 
       group: None,
     });
   }
-  Ok(nodes)
+  nodes
 }
 
 /// Dispatch a single OneBot v11 action to the underlying [`PhiliaApi`].

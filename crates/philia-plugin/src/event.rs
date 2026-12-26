@@ -1,13 +1,41 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use philia_protocol::types::{MessageSegment, PhiliaEvent};
+use philia_protocol::types::{MemberRole, MessageSegment, PhiliaEvent};
 use philia_util::PhiliaError;
 use tracing::{debug, error};
 
 use crate::context::{BaseContext, HookRegistry, PluginContext};
-use crate::manager::{RegisteredCommand, RegisteredEvent, RegisteredMiddleware};
-use crate::types::{CommandConfig, NextFn};
+use crate::manager::{RegisteredCommand, RegisteredEvent, RegisteredMiddleware, SubPluginPolicy};
+use crate::types::{CommandConfig, NextFn, PermissionLevel};
+
+/// Resolve the effective [`PermissionLevel`] of an event sender.
+pub fn resolve_permission_level(event: &PhiliaEvent) -> PermissionLevel {
+  if event.user.block == Some(true) {
+    return PermissionLevel::Ban;
+  }
+  if let Some(ref member) = event.member {
+    return match member.role {
+      Some(MemberRole::Owner) => PermissionLevel::Owner,
+      Some(MemberRole::Admin) => PermissionLevel::Admin,
+      Some(MemberRole::Member) | None => PermissionLevel::User,
+    };
+  }
+  PermissionLevel::User
+}
+
+fn plugin_allowed_for_event(
+  plugin_name: &str,
+  event: &PhiliaEvent,
+  policies: &BTreeMap<String, SubPluginPolicy>,
+) -> bool {
+  let Some(policy) = policies.get(plugin_name) else {
+    return true;
+  };
+  let group_id = event.group.as_ref().map(|g| g.id.as_str());
+  policy.is_allowed_in_group(group_id)
+}
 
 pub struct EventDispatcher {
   pub hooks: Arc<HookRegistry>,
@@ -30,8 +58,23 @@ impl EventDispatcher {
     commands: &[RegisteredCommand],
     events: &[RegisteredEvent],
   ) -> bool {
+    let empty_policies = BTreeMap::new();
     self
-      .dispatch_hooks(event, base, middlewares, commands, events)
+      .dispatch_hooks(event, base, middlewares, commands, events, &empty_policies)
+      .await
+  }
+
+  pub async fn dispatch_with_policies(
+    &self,
+    event: PhiliaEvent,
+    base: &BaseContext,
+    middlewares: &[RegisteredMiddleware],
+    commands: &[RegisteredCommand],
+    events: &[RegisteredEvent],
+    policies: &BTreeMap<String, SubPluginPolicy>,
+  ) -> bool {
+    self
+      .dispatch_hooks(event, base, middlewares, commands, events, policies)
       .await
   }
 
@@ -42,6 +85,7 @@ impl EventDispatcher {
     middlewares: &[RegisteredMiddleware],
     commands: &[RegisteredCommand],
     events: &[RegisteredEvent],
+    policies: &BTreeMap<String, SubPluginPolicy>,
   ) -> bool {
     let matched = self.hooks.match_all(&event).await;
     for (_id, plugin_name, handler) in matched {
@@ -74,7 +118,7 @@ impl EventDispatcher {
     }
 
     self
-      .dispatch_middleware(event, base, middlewares, commands, events)
+      .dispatch_middleware(event, base, middlewares, commands, events, policies)
       .await
   }
 
@@ -85,6 +129,7 @@ impl EventDispatcher {
     middlewares: &[RegisteredMiddleware],
     commands: &[RegisteredCommand],
     events: &[RegisteredEvent],
+    policies: &BTreeMap<String, SubPluginPolicy>,
   ) -> bool {
     let matching_mw: Vec<RegisteredMiddleware> = middlewares
       .iter()
@@ -95,6 +140,7 @@ impl EventDispatcher {
             .scene
             .as_deref()
             .is_none_or(|scene| scene == event.scene)
+          && plugin_allowed_for_event(&m.plugin_name, &event, policies)
       })
       .cloned()
       .collect();
@@ -104,6 +150,7 @@ impl EventDispatcher {
     let base_owned = base.clone();
     let hooks = Arc::clone(&self.hooks);
     let cmd_cfg = self.command_config.clone();
+    let policies_arc = Arc::new(policies.clone());
 
     run_middleware_at(
       0,
@@ -114,6 +161,7 @@ impl EventDispatcher {
       cmd_cfg,
       Arc::new(commands_vec),
       Arc::new(events_vec),
+      policies_arc,
     )
     .await
   }
@@ -125,6 +173,7 @@ impl EventDispatcher {
     commands: &[RegisteredCommand],
     events: &[RegisteredEvent],
   ) -> bool {
+    let empty_policies = BTreeMap::new();
     dispatch_event_inner(
       event,
       base,
@@ -132,6 +181,7 @@ impl EventDispatcher {
       &self.command_config,
       commands,
       events,
+      &empty_policies,
     )
     .await
   }
@@ -142,7 +192,16 @@ impl EventDispatcher {
     base: &BaseContext,
     commands: &[RegisteredCommand],
   ) -> bool {
-    dispatch_commands_inner(event, base, &self.hooks, &self.command_config, commands).await
+    let empty_policies = BTreeMap::new();
+    dispatch_commands_inner(
+      event,
+      base,
+      &self.hooks,
+      &self.command_config,
+      commands,
+      &empty_policies,
+    )
+    .await
   }
 }
 
@@ -156,10 +215,14 @@ fn run_middleware_at(
   cmd_cfg: CommandConfig,
   commands: Arc<Vec<RegisteredCommand>>,
   events: Arc<Vec<RegisteredEvent>>,
+  policies: Arc<BTreeMap<String, SubPluginPolicy>>,
 ) -> crate::context::BoxFuture<'static, bool> {
   Box::pin(async move {
     if index >= middlewares.len() {
-      return dispatch_event_inner(&event, &base, &hooks, &cmd_cfg, &commands, &events).await;
+      return dispatch_event_inner(
+        &event, &base, &hooks, &cmd_cfg, &commands, &events, &policies,
+      )
+      .await;
     }
 
     let mw = &middlewares[index];
@@ -184,6 +247,7 @@ fn run_middleware_at(
       let cmd_cfg = cmd_cfg.clone();
       let commands = Arc::clone(&commands);
       let events = Arc::clone(&events);
+      let policies = Arc::clone(&policies);
       Box::pin(async move {
         if called.swap(true, Ordering::SeqCst) {
           error!(plugin = %next_plugin_name, "[middleware] duplicate next() call");
@@ -199,6 +263,7 @@ fn run_middleware_at(
             cmd_cfg,
             commands,
             events,
+            policies,
           )
           .await,
         )
@@ -231,9 +296,10 @@ async fn dispatch_event_inner(
   cmd_cfg: &CommandConfig,
   commands: &[RegisteredCommand],
   events: &[RegisteredEvent],
+  policies: &BTreeMap<String, SubPluginPolicy>,
 ) -> bool {
   if event.event_type == "message"
-    && dispatch_commands_inner(event, base, hooks, cmd_cfg, commands).await
+    && dispatch_commands_inner(event, base, hooks, cmd_cfg, commands, policies).await
   {
     return true;
   }
@@ -245,6 +311,9 @@ async fn dispatch_event_inner(
     if let Some(ref scene) = entry.def.scene
       && scene != &event.scene
     {
+      continue;
+    }
+    if !plugin_allowed_for_event(&entry.plugin_name, event, policies) {
       continue;
     }
 
@@ -288,11 +357,13 @@ async fn dispatch_commands_inner(
   hooks: &Arc<HookRegistry>,
   cmd_cfg: &CommandConfig,
   commands: &[RegisteredCommand],
+  policies: &BTreeMap<String, SubPluginPolicy>,
 ) -> bool {
   let full_text = extract_text_message(event);
   let Some(body) = full_text.strip_prefix(&cmd_cfg.prefix) else {
     return false;
   };
+  let sender_perm = resolve_permission_level(event);
 
   for entry in commands {
     if entry.def.event_type != event.event_type {
@@ -301,6 +372,20 @@ async fn dispatch_commands_inner(
     if let Some(ref scene) = entry.def.scene
       && scene != &event.scene
     {
+      continue;
+    }
+    if !plugin_allowed_for_event(&entry.plugin_name, event, policies) {
+      continue;
+    }
+    if let Some(required) = entry.def.permission
+      && sender_perm > required
+    {
+      debug!(
+        plugin = %entry.plugin_name,
+        ?sender_perm,
+        ?required,
+        "[command] denied by permission level"
+      );
       continue;
     }
 

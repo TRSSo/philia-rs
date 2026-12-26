@@ -449,6 +449,19 @@ async fn convert_single_philia(
         .elements
         .push(convert_file_segment(api, "video", fs).await);
     }
+    MessageSegment::Forward { data, id, nodes } => {
+      let summary = if data == "id" {
+        format!("[合并转发: {}]", id.as_deref().unwrap_or(""))
+      } else {
+        let count = nodes.as_ref().map(|n| n.len()).unwrap_or(0);
+        format!("[合并转发: {count}条消息]")
+      };
+      out.brief.push_str(&summary);
+      out.elements.push(OicqElement::Text {
+        text: summary,
+        markdown: None,
+      });
+    }
   }
 }
 

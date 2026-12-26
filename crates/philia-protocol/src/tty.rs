@@ -159,6 +159,15 @@ impl TtyMessageConverter {
       MessageSegment::Audio(file) => self.append_file(file, "音频", api, summary).await,
       MessageSegment::Voice(file) => self.append_file(file, "语音", api, summary).await,
       MessageSegment::Video(file) => self.append_file(file, "视频", api, summary).await,
+      MessageSegment::Forward { id, nodes, .. } => {
+        if let Some(fid) = id {
+          summary.push_str(&format!("[合并转发: {fid}]"));
+        } else if let Some(list) = nodes {
+          summary.push_str(&format!("[合并转发: {}条]", list.len()));
+        } else {
+          summary.push_str("[合并转发]");
+        }
+      }
     }
   }
 

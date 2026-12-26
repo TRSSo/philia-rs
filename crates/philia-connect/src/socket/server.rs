@@ -69,6 +69,22 @@ fn accept_stream_session<R, W>(
       }
     };
 
+    if let Some(expected) = opts_c.access_token.as_deref().filter(|s| !s.is_empty()) {
+      let provided = remote_meta.auth.as_deref().unwrap_or("");
+      let expected_hmac = crate::protocol::hmac_sha256_hex(
+        expected,
+        &format!("{}:{}", opts_c.meta.id, remote_meta.id),
+      );
+      let ok = crate::protocol::constant_time_eq(provided, expected)
+        || crate::protocol::constant_time_eq(provided, &expected_hmac);
+      if !ok {
+        debug!(remote_id = %remote_meta.id, "socket handshake rejected: unauthorized");
+        let mut st = state_c.lock().expect("server state poisoned");
+        st.handshaking.remove(&conn_id);
+        return;
+      }
+    }
+
     if let Some(max) = limit
       && active_c.load(Ordering::SeqCst) as usize >= max
     {

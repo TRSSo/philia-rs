@@ -131,12 +131,34 @@ pub fn ob11_segments_to_philia(segments: &[Ob11Segment]) -> (Vec<MessageSegment>
         summary.push_str("[文件]");
       }
       "forward" => {
-        let data = serde_json::to_value(seg).unwrap_or(Value::Null);
-        after.push(MessageSegment::Extend {
-          extend: "OneBotv11.forward".into(),
-          data,
-        });
-        summary.push_str("[forward]");
+        if let Some(fid) = seg
+          .data
+          .get("id")
+          .and_then(|v| {
+            v.as_str()
+              .map(ToOwned::to_owned)
+              .or_else(|| v.as_i64().map(|n| n.to_string()))
+          })
+          .filter(|s| !s.is_empty())
+        {
+          after.push(MessageSegment::forward_id(fid.clone()));
+          summary.push_str(&format!("[合并转发: {fid}]"));
+        } else if let Some(nodes) = seg
+          .data
+          .get("nodes")
+          .and_then(|v| serde_json::from_value::<Vec<philia_protocol::ForwardNode>>(v.clone()).ok())
+          .filter(|v| !v.is_empty())
+        {
+          summary.push_str(&format!("[合并转发: {}条]", nodes.len()));
+          after.push(MessageSegment::forward_nodes(nodes));
+        } else {
+          let data = serde_json::to_value(seg).unwrap_or(Value::Null);
+          after.push(MessageSegment::Extend {
+            extend: "OneBotv11.forward".into(),
+            data,
+          });
+          summary.push_str("[forward]");
+        }
       }
       t if Ob11Segment::is_extend_type(t) => {
         let data = serde_json::to_value(seg).unwrap_or(Value::Null);
@@ -283,6 +305,25 @@ pub fn philia_to_ob11(segments: &[MessageSegment]) -> (Vec<Ob11Segment>, String)
               after.push(ob_seg);
             }
           }
+        }
+      }
+      MessageSegment::Forward { data, id, nodes } => {
+        if data == "id"
+          && let Some(fid) = id
+        {
+          after.push(Ob11Segment::new(
+            "forward",
+            serde_json::json!({ "id": fid }),
+          ));
+          summary.push_str(&format!("[合并转发: {fid}]"));
+        } else if let Some(list) = nodes {
+          after.push(Ob11Segment::new(
+            "forward",
+            serde_json::json!({ "nodes": list }),
+          ));
+          summary.push_str(&format!("[合并转发: {}条]", list.len()));
+        } else {
+          summary.push_str("[合并转发]");
         }
       }
       MessageSegment::Button { .. } => {}

@@ -210,6 +210,23 @@ pub fn milky_to_philia(
           path: None,
         }));
       }
+      "forward" => {
+        if let Some(fid) = data
+          .get("forward_id")
+          .or_else(|| data.get("id"))
+          .and_then(value_as_string)
+          .filter(|s| !s.is_empty())
+        {
+          out.segments.push(MessageSegment::forward_id(fid.clone()));
+          out.summary.push_str(&format!("[合并转发: {fid}]"));
+        } else {
+          out.segments.push(MessageSegment::Extend {
+            extend: "Milky.forward".to_string(),
+            data: item.clone(),
+          });
+          out.summary.push_str("[forward]");
+        }
+      }
       other if INCOMING_EXTEND_TYPES.contains(&other) => {
         out.segments.push(MessageSegment::Extend {
           extend: format!("Milky.{other}"),
@@ -369,6 +386,27 @@ pub async fn philia_to_milky<F: FileHandler + ?Sized>(
           } else {
             out.segments.push(data.clone());
           }
+        }
+      }
+      MessageSegment::Forward { data, id, nodes } => {
+        if data == "id"
+          && let Some(fid) = id
+        {
+          out.segments.push(json!({
+            "type": "forward",
+            "data": { "forward_id": fid }
+          }));
+          out.summary.push_str(&format!("[合并转发: {fid}]"));
+        } else if let Some(list) = nodes {
+          out.segments.push(json!({
+            "type": "forward",
+            "data": { "messages": list }
+          }));
+          out
+            .summary
+            .push_str(&format!("[合并转发: {}条]", list.len()));
+        } else {
+          out.summary.push_str("[合并转发]");
         }
       }
       MessageSegment::Button { .. } => {}

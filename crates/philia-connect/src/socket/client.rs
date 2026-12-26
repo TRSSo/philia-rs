@@ -437,11 +437,15 @@ impl SocketClient {
     W: AsyncWrite + Unpin + Send + 'static,
   {
     let mut decoder = FrameDecoder::new();
+    let mut local_meta = self.opts.meta.clone();
+    if let Some(token) = self.opts.access_token.as_deref().filter(|s| !s.is_empty()) {
+      local_meta.auth = Some(token.to_string());
+    }
     let (remote_meta, encoder) = perform_socket_handshake(
       &mut reader,
       &mut writer,
       &mut decoder,
-      &self.opts.meta,
+      &local_meta,
       self.opts.timeout.send,
     )
     .await?;

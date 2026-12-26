@@ -1,5 +1,6 @@
 pub mod runner;
 pub mod tui;
+pub mod webui_native;
 
 pub use philia_connect as connect;
 pub use philia_milky as milky;

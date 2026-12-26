@@ -426,6 +426,13 @@ pub enum MessageSegment {
   Voice(FileSegment),
   Audio(FileSegment),
   Video(FileSegment),
+  Forward {
+    data: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nodes: Option<Vec<ForwardNode>>,
+  },
   Button {
     data: Vec<Vec<ButtonItem>>,
   },
@@ -469,6 +476,22 @@ impl MessageSegment {
     Self::Reply {
       data: id.into(),
       summary,
+    }
+  }
+
+  pub fn forward_id(id: impl Into<String>) -> Self {
+    Self::Forward {
+      data: "id".into(),
+      id: Some(id.into()),
+      nodes: None,
+    }
+  }
+
+  pub fn forward_nodes(nodes: Vec<ForwardNode>) -> Self {
+    Self::Forward {
+      data: "nodes".into(),
+      id: None,
+      nodes: Some(nodes),
     }
   }
 }

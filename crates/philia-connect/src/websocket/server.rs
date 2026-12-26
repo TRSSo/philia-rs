@@ -7,13 +7,49 @@ use philia_util::{PhiliaError, Result};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::accept_async;
+use tokio_tungstenite::accept_hdr_async;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::{StatusCode, header};
 use tracing::{debug, info, warn};
 
 use crate::client::RpcSession;
 use crate::handle::HandleMap;
-use crate::protocol::{ConnectOptions, MetaInfo};
+use crate::protocol::{ConnectOptions, MetaInfo, constant_time_eq, redact_query_token};
 use crate::websocket::client::{perform_ws_handshake, spawn_ws_io};
+
+fn extract_ws_token(req: &Request) -> Option<String> {
+  if let Some(auth) = req
+    .headers()
+    .get(header::AUTHORIZATION)
+    .and_then(|v| v.to_str().ok())
+  {
+    let trimmed = auth.trim();
+    let token = trimmed
+      .strip_prefix("Bearer ")
+      .or_else(|| trimmed.strip_prefix("bearer "))
+      .map(str::trim)
+      .unwrap_or(trimmed);
+    if !token.is_empty() {
+      return Some(token.to_string());
+    }
+  }
+  if let Some(query) = req.uri().query() {
+    for pair in query.split('&') {
+      if let Some(("access_token", val)) = pair.split_once('=')
+        && !val.is_empty()
+      {
+        return Some(val.to_string());
+      }
+    }
+  }
+  None
+}
+
+fn unauthorized_ws_response() -> ErrorResponse {
+  let mut resp = ErrorResponse::new(Some("Unauthorized".to_string()));
+  *resp.status_mut() = StatusCode::UNAUTHORIZED;
+  resp
+}
 
 struct WsServerState {
   next_conn_id: u64,
@@ -140,7 +176,25 @@ impl WsServer {
                 let active_c = Arc::clone(&active_count);
 
                 let hs_task = tokio::spawn(async move {
-                    let mut ws = match accept_async(stream).await {
+                    let expected_token = opts_c.access_token.clone();
+                    #[allow(clippy::result_large_err)]
+                    let ws_res = accept_hdr_async(stream, move |req: &Request, resp: Response| {
+                        let safe_uri = redact_query_token(&req.uri().to_string());
+                        if let Some(expected) = expected_token.as_deref().filter(|s| !s.is_empty()) {
+                            let provided = extract_ws_token(req);
+                            if !provided
+                                .as_deref()
+                                .is_some_and(|tok| constant_time_eq(tok, expected))
+                            {
+                                debug!(%peer, uri = %safe_uri, "WS upgrade rejected: unauthorized");
+                                return Err(unauthorized_ws_response());
+                            }
+                        }
+                        debug!(%peer, uri = %safe_uri, "WS upgrade accepted");
+                        Ok(resp)
+                    })
+                    .await;
+                    let mut ws = match ws_res {
                         Ok(ws) => ws,
                         Err(err) => {
                             debug!(%peer, %err, "WS upgrade failed");
