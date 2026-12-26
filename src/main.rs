@@ -124,7 +124,7 @@ enum ServiceCommands {
     /// Workspace root or project directory
     #[arg(long, default_value = ".")]
     root: PathBuf,
-    /// Project directory to run (defaults to root)
+    /// Project directory to run (defaults to <root>/Project/Impl/Default)
     #[arg(long)]
     dir: Option<PathBuf>,
     /// System user to run the service as
@@ -139,6 +139,15 @@ enum ServiceCommands {
     /// RestartSec value in seconds
     #[arg(long, default_value_t = 5)]
     restart_sec: u32,
+    /// Systemd unit name (used when --write is specified without a path)
+    #[arg(long, default_value = "philia-rs.service")]
+    name: String,
+    /// Write the generated unit file to /etc/systemd/system/<name> (or a custom path)
+    #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = "")]
+    write: Option<String>,
+    /// Write the generated unit file to the specified output path
+    #[arg(long, value_name = "PATH")]
+    out: Option<PathBuf>,
   },
 }
 
@@ -433,22 +442,59 @@ async fn run_cli(cli: Cli) -> Result<()> {
         exec,
         description,
         restart_sec,
+        name,
+        write,
+        out,
       } => {
         let work_dir = std::fs::canonicalize(&root).unwrap_or(root);
         let run_dir = dir
           .map(|d| std::fs::canonicalize(&d).unwrap_or(d))
-          .unwrap_or_else(|| work_dir.clone());
+          .unwrap_or_else(|| work_dir.join("Project").join("Impl").join("Default"));
         let exec_bin = exec
           .or_else(|| std::env::current_exe().ok())
           .unwrap_or_else(|| PathBuf::from("/usr/local/bin/philia-rs"));
         let user_line = user.map(|u| format!("User={u}\n")).unwrap_or_default();
-        print!(
+        let unit = format!(
           "[Unit]\nDescription={description}\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\n{user_line}WorkingDirectory={}\nExecStart={} run {} --root {}\nRestart=on-failure\nRestartSec={restart_sec}\nEnvironment=RUST_LOG=info\n\n[Install]\nWantedBy=multi-user.target\n",
           work_dir.display(),
           exec_bin.display(),
           run_dir.display(),
           work_dir.display(),
         );
+        let target_path = if let Some(path) = out {
+          Some(path)
+        } else {
+          write.map(|w| {
+            if w.is_empty() {
+              let unit_name = if name.ends_with(".service") {
+                name
+              } else {
+                format!("{name}.service")
+              };
+              PathBuf::from("/etc/systemd/system").join(unit_name)
+            } else {
+              PathBuf::from(w)
+            }
+          })
+        };
+        if let Some(path) = target_path {
+          if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+          {
+            std::fs::create_dir_all(parent).map_err(|e| {
+              PhiliaError::msg(format!(
+                "failed to create directory {}: {e}",
+                parent.display()
+              ))
+            })?;
+          }
+          std::fs::write(&path, &unit).map_err(|e| {
+            PhiliaError::msg(format!("failed to write unit file {}: {e}", path.display()))
+          })?;
+          println!("Wrote systemd unit file to {}", path.display());
+        } else {
+          print!("{unit}");
+        }
         Ok(())
       }
     },

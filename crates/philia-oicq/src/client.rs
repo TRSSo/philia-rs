@@ -60,6 +60,7 @@ struct ClientState {
   classes: HashMap<i32, String>,
   blacklist: HashSet<String>,
   stats: OicqStats,
+  last_seq: Option<u64>,
 }
 
 /// OICQ / ICQQ compatibility client backed by a `PhiliaApi`.
@@ -376,6 +377,44 @@ impl OicqClient {
       .await
   }
 
+  /// Return the last processed event sequence number for this client.
+  pub fn last_seq(&self) -> Option<u64> {
+    self.state.read().ok().and_then(|s| s.last_seq)
+  }
+
+  /// Return the sequence cursor to pass as `resume_from_seq` on reconnect.
+  pub fn resume_from_seq(&self) -> Option<u64> {
+    self.last_seq()
+  }
+
+  fn unsupported_raw_packet_err(method: &str) -> PhiliaError {
+    PhiliaError::new(
+      "UnsupportedError",
+      format!("{method} is not supported on non-ICQQ backends (code 1404)"),
+    )
+    .with_detail(json!({ "code": 1404, "method": method }))
+  }
+
+  pub async fn send_oidb(&self, _cmd: &str, _body: &[u8]) -> Result<Vec<u8>> {
+    Err(Self::unsupported_raw_packet_err("send_oidb"))
+  }
+
+  pub async fn write_uni(&self, _cmd: &str, _body: &[u8]) -> Result<()> {
+    Err(Self::unsupported_raw_packet_err("write_uni"))
+  }
+
+  pub async fn send_packet(&self, _cmd: &str, _body: &[u8]) -> Result<Vec<u8>> {
+    Err(Self::unsupported_raw_packet_err("send_packet"))
+  }
+
+  pub async fn send_uni(&self, _cmd: &str, _body: &[u8]) -> Result<()> {
+    Err(Self::unsupported_raw_packet_err("send_uni"))
+  }
+
+  pub async fn send_oidb_svc_trpc_tcp(&self, _cmd: &str, _body: &[u8]) -> Result<Vec<u8>> {
+    Err(Self::unsupported_raw_packet_err("send_oidb_svc_trpc_tcp"))
+  }
+
   /// Subscribe to an ICQQ event key with bubbling support.
   pub fn on<F>(&self, key: impl Into<String>, handler: F)
   where
@@ -385,7 +424,16 @@ impl OicqClient {
   }
 
   /// Convert and dispatch a `PhiliaEvent` through the bubbling emitter.
+  /// Deduplicates events whose `seq <= last_seq`.
   pub async fn dispatch_philia_event(&self, event: &PhiliaEvent) -> Option<OicqEvent> {
+    if let Some(seq) = event.seq
+      && let Ok(mut st) = self.state.write()
+    {
+      if st.last_seq.is_some_and(|prev| seq <= prev) {
+        return None;
+      }
+      st.last_seq = Some(seq);
+    }
     let oicq = from_philia_event(event, &self.uin(), Some(self.api.as_ref())).await?;
     if matches!(
       oicq,

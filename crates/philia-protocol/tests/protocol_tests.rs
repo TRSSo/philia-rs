@@ -447,6 +447,7 @@ fn make_message_event(
     reaction: None,
     change: None,
     raw: None,
+    seq: None,
   }
 }
 
@@ -477,6 +478,7 @@ fn make_request_event(id: &str, scene: &str, state: &str) -> PhiliaEvent {
     reaction: None,
     change: None,
     raw: None,
+    seq: None,
   }
 }
 
@@ -1639,4 +1641,41 @@ async fn cross_ts_rs_event_schema_and_polymorphic_api_compatibility() {
   .await
   .unwrap();
   assert_eq!(r_multi.as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn test_event_router_replay_ring_buffer_and_resume_from_seq() {
+  let router = EventRouter::new();
+  for i in 1..=260u64 {
+    let ev = make_message_event(&format!("m-{i}"), "group", "u1", Some("g1"), "msg");
+    router.publish(&ev).await;
+  }
+  assert_eq!(router.latest_seq(), 260);
+
+  let sub = EventSubscription {
+    event_type: "message".to_string(),
+    scene: Some("group".to_string()),
+    handle: "onMsg".to_string(),
+    uid: None,
+    gid: None,
+  };
+
+  // Oldest retained event in 256-entry ring buffer should be seq 5 (260 - 256 + 1 = 5).
+  let all_retained = router.replay_since(0, std::slice::from_ref(&sub));
+  assert_eq!(all_retained.len(), 256);
+  assert_eq!(all_retained.first().unwrap().1.seq, Some(5));
+  assert_eq!(all_retained.last().unwrap().1.seq, Some(260));
+
+  // Resume from seq 258 should replay only 259 and 260.
+  let ep = RecordingEndpoint::new("ep-resume");
+  let (_list, missed) = router.receive_with_resume(vec![sub.clone()], ep.clone(), Some(258));
+  assert_eq!(missed.len(), 2);
+  assert_eq!(missed[0].1.seq, Some(259));
+  assert_eq!(missed[1].1.seq, Some(260));
+
+  router.replay_missed(258, &[sub], ep.clone()).await;
+  let calls = ep.calls();
+  assert_eq!(calls.len(), 2);
+  assert_eq!(calls[0].1["seq"], json!(259));
+  assert_eq!(calls[1].1["seq"], json!(260));
 }

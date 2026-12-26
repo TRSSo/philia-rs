@@ -365,6 +365,17 @@ impl TtyApi {
     self.event_router.receive(subs, endpoint)
   }
 
+  pub fn receive_event_with_resume(
+    &self,
+    subs: Vec<EventSubscription>,
+    endpoint: Arc<dyn RpcEndpoint>,
+    resume_from_seq: Option<u64>,
+  ) -> (Vec<EventSubscription>, Vec<(String, PhiliaEvent)>) {
+    self
+      .event_router
+      .receive_with_resume(subs, endpoint, resume_from_seq)
+  }
+
   pub fn unreceive_event(
     &self,
     subs: Vec<EventSubscription>,
@@ -621,6 +632,7 @@ impl PhiliaApi for TtyApi {
       reaction: None,
       change: None,
       raw: None,
+      seq: None,
     };
     self.inner.write().await.messages.push(event);
     Ok(SendMsgResponse {
@@ -961,6 +973,7 @@ impl TtyImpl {
       reaction: None,
       change: None,
       raw: None,
+      seq: None,
     };
     self.api.push_incoming_message(event.clone()).await;
     Ok(event)

@@ -452,26 +452,70 @@ async fn convert_single_philia(
   }
 }
 
+const MAX_FILE_RESOLVE_DEPTH: u8 = 1;
+
+async fn resolve_file_segment_with_depth(
+  api: Option<&dyn PhiliaApi>,
+  fs: &FileSegment,
+  depth: u8,
+) -> FileSegment {
+  if depth >= MAX_FILE_RESOLVE_DEPTH
+    || fs.data != FileDataKind::Id
+    || fs.id.as_deref().is_none_or(str::is_empty)
+  {
+    return fs.clone();
+  }
+  let Some(api) = api else {
+    return fs.clone();
+  };
+  let id = fs.id.as_deref().unwrap_or_default();
+  match api.get_file(id).await {
+    Ok(mut fetched) => {
+      if fetched.name.is_empty() && !fs.name.is_empty() {
+        fetched.name = fs.name.clone();
+      }
+      if fetched.url.is_none() {
+        fetched.url = fs.url.clone();
+      }
+      if fetched.id.is_none() {
+        fetched.id = fs.id.clone();
+      }
+      if fetched.size.is_none() {
+        fetched.size = fs.size;
+      }
+      if fetched.summary.is_none() {
+        fetched.summary = fs.summary.clone();
+      }
+      if fetched.data == FileDataKind::Id
+        && fetched.id.as_deref() != Some(id)
+        && depth + 1 < MAX_FILE_RESOLVE_DEPTH
+      {
+        Box::pin(resolve_file_segment_with_depth(
+          Some(api),
+          &fetched,
+          depth + 1,
+        ))
+        .await
+      } else {
+        fetched
+      }
+    }
+    Err(_) => fs.clone(),
+  }
+}
+
 async fn convert_file_segment(
   api: Option<&dyn PhiliaApi>,
   target_kind: &str,
   fs: &FileSegment,
 ) -> OicqElement {
-  let resolved = if fs.data == FileDataKind::Id
-    && let Some(id) = fs.id.as_deref()
-    && let Some(api) = api
-    && let Ok(fetched) = api.get_file(id).await
-  {
-    fetched
-  } else {
-    fs.clone()
-  };
+  let resolved = resolve_file_segment_with_depth(api, fs, 0).await;
 
   let (source, url, fid) = match resolved.data {
     FileDataKind::Id => (
       FileSource::Str(resolved.id.clone().unwrap_or_default()),
-      resolved.url.clone(),
-      resolved.id.clone(),
+      resolved.url.clone().or_else(|| fs.url.clone()),
+      resolved.id.clone().or_else(|| fs.id.clone()),
     ),
     FileDataKind::Path => (
       FileSource::Str(resolved.path.clone().unwrap_or_default()),

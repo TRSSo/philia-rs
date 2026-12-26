@@ -228,6 +228,7 @@ impl PhiliaApi for MockPhiliaApi {
       reaction: None,
       change: None,
       raw: None,
+      seq: None,
     })
   }
 
@@ -579,6 +580,7 @@ fn base_event(event_type: &str, scene: &str) -> PhiliaEvent {
     }),
     change: None,
     raw: None,
+    seq: None,
   }
 }
 

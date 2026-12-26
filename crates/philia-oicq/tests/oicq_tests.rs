@@ -305,6 +305,7 @@ impl PhiliaApi for MockApi {
       reaction: None,
       change: None,
       raw: Some(json!({ "seq": 7, "rand": 8 })),
+      seq: None,
     })
   }
 
@@ -361,6 +362,7 @@ impl PhiliaApi for MockApi {
         reaction: None,
         change: None,
         raw: None,
+        seq: None,
       }]);
     }
     if id == "h-2" {
@@ -394,6 +396,7 @@ impl PhiliaApi for MockApi {
         reaction: None,
         change: None,
         raw: Some(json!({ "seq": 5, "rand": 2 })),
+        seq: None,
       }]);
     }
     Ok(vec![
@@ -427,6 +430,7 @@ impl PhiliaApi for MockApi {
         reaction: None,
         change: None,
         raw: Some(json!({ "seq": 15, "rand": 1 })),
+        seq: None,
       },
       PhiliaEvent {
         id: "h-2".into(),
@@ -458,6 +462,7 @@ impl PhiliaApi for MockApi {
         reaction: None,
         change: None,
         raw: Some(json!({ "seq": 5, "rand": 2 })),
+        seq: None,
       },
     ])
   }
@@ -494,6 +499,7 @@ impl PhiliaApi for MockApi {
       reaction: None,
       change: None,
       raw: Some(json!({ "seq": 7 })),
+      seq: None,
     }])
   }
 
@@ -615,6 +621,7 @@ fn make_group_msg_event(message: Vec<MessageSegment>) -> PhiliaEvent {
     reaction: None,
     change: None,
     raw: Some(json!({ "seq": 12, "rand": 34, "font": "Arial" })),
+    seq: None,
   }
 }
 
@@ -1209,6 +1216,7 @@ async fn test_from_philia_event_all_notices_and_requests() {
     raw: Some(
       json!({ "seq": 5, "rand": 6, "action": "poked", "suffix": "!", "set": true, "duration": 60 }),
     ),
+    seq: None,
   };
 
   let api = MockApi::default();
@@ -1595,4 +1603,321 @@ async fn test_philia_to_oicq_button_qqbot_passthrough() {
       &elems[0],
       OicqElement::Button { content: Some(c), .. } if c.rows[0].buttons[0].id.as_deref() == Some("raw-btn")
   ));
+}
+
+#[tokio::test]
+async fn test_v41_new_notices_raw_packet_1404_and_seq_dedup() {
+  let base = |event_type: &str, scene: &str| PhiliaEvent {
+    id: "ev-v41".into(),
+    event_type: event_type.into(),
+    scene: scene.into(),
+    time: 100,
+    user: UserInfo {
+      id: "20001".into(),
+      name: "Alice".into(),
+      ..Default::default()
+    },
+    member: None,
+    group: Some(PhiliaGroupInfo {
+      id: "30001".into(),
+      name: "G1".into(),
+      ..Default::default()
+    }),
+    message: None,
+    summary: None,
+    is_self: None,
+    is_self_target: None,
+    message_id: Some("mid-v41".into()),
+    reason: Some("network drop".into()),
+    state: None,
+    target: Some(UserInfo {
+      id: "20002".into(),
+      name: "Bob".into(),
+      ..Default::default()
+    }),
+    operator: Some(GroupMemberInfo {
+      id: "20003".into(),
+      ..Default::default()
+    }),
+    invitor: None,
+    file: Some(FileSegment {
+      data: FileDataKind::Url,
+      name: "report.pdf".into(),
+      id: Some("fid-99".into()),
+      url: Some("https://example.com/report.pdf".into()),
+      path: None,
+      binary: None,
+      summary: None,
+      size: Some(4096),
+    }),
+    reaction: Some(philia_protocol::MessageReactionData {
+      reaction_type: "emoji".into(),
+      id: "128077".into(),
+    }),
+    change: Some(json!({ "name": "NewGroupName" })),
+    raw: None,
+    seq: None,
+  };
+
+  let mut kickoff = base("notice", "bot_offline");
+  kickoff.state = Some("kickoff".into());
+  kickoff.reason = Some("kicked by another device".into());
+  assert_eq!(
+    from_philia_event(&kickoff, "10000", None)
+      .await
+      .unwrap()
+      .primary_key(),
+    "system.offline.kickoff"
+  );
+  assert_eq!(
+    from_philia_event(&base("notice", "bot_offline"), "10000", None)
+      .await
+      .unwrap()
+      .primary_key(),
+    "system.offline.network"
+  );
+  assert_eq!(
+    from_philia_event(&base("notice", "user_file_upload"), "10000", None)
+      .await
+      .unwrap()
+      .primary_key(),
+    "notice.friend.file"
+  );
+  assert_eq!(
+    from_philia_event(&base("notice", "group_file_upload"), "10000", None)
+      .await
+      .unwrap()
+      .primary_key(),
+    "notice.group.file"
+  );
+  assert!(matches!(
+    from_philia_event(&base("notice", "group_essence_message_add"), "10000", None)
+      .await
+      .unwrap(),
+    OicqEvent::GroupEssence(e) if e.set && e.message_id == "mid-v41"
+  ));
+  assert!(matches!(
+    from_philia_event(&base("notice", "group_essence_message_del"), "10000", None)
+      .await
+      .unwrap(),
+    OicqEvent::GroupEssence(e) if !e.set
+  ));
+  assert!(matches!(
+    from_philia_event(&base("notice", "user_message_reaction_add"), "10000", None)
+      .await
+      .unwrap(),
+    OicqEvent::FriendReaction(e) if e.set && e.reaction_id == "128077"
+  ));
+  assert!(matches!(
+    from_philia_event(&base("notice", "user_message_reaction_del"), "10000", None)
+      .await
+      .unwrap(),
+    OicqEvent::FriendReaction(e) if !e.set
+  ));
+  assert!(matches!(
+    from_philia_event(&base("notice", "group_message_reaction_add"), "10000", None)
+      .await
+      .unwrap(),
+    OicqEvent::GroupReaction(e) if e.set && e.group_id.as_deref() == Some("30001")
+  ));
+  assert!(matches!(
+    from_philia_event(&base("notice", "group_message_reaction_del"), "10000", None)
+      .await
+      .unwrap(),
+    OicqEvent::GroupReaction(e) if !e.set
+  ));
+  assert_eq!(
+    from_philia_event(&base("notice", "group_info"), "10000", None)
+      .await
+      .unwrap()
+      .primary_key(),
+    "notice.group.info"
+  );
+  assert_eq!(
+    from_philia_event(&base("notice", "group_member_info"), "10000", None)
+      .await
+      .unwrap()
+      .primary_key(),
+    "notice.group.member_info"
+  );
+
+  // Raw packet methods return structured 1404 error.
+  let client = OicqClient::with_uin("10000", Arc::new(MockApi::default()), OicqConfig::default());
+  for err in [
+    client.send_oidb("cmd", b"").await.unwrap_err(),
+    client.write_uni("cmd", b"").await.unwrap_err(),
+    client.send_packet("cmd", b"").await.unwrap_err(),
+    client.send_uni("cmd", b"").await.unwrap_err(),
+    client.send_oidb_svc_trpc_tcp("cmd", b"").await.unwrap_err(),
+  ] {
+    assert_eq!(
+      err.detail.as_ref().and_then(|d| d.get("code")),
+      Some(&json!(1404))
+    );
+  }
+
+  // OicqClient last_seq deduplication.
+  let mut ev1 = base("notice", "group_info");
+  ev1.seq = Some(7);
+  assert!(client.dispatch_philia_event(&ev1).await.is_some());
+  assert_eq!(client.last_seq(), Some(7));
+  assert_eq!(client.resume_from_seq(), Some(7));
+  assert!(client.dispatch_philia_event(&ev1).await.is_none());
+  let mut ev2 = base("notice", "group_info");
+  ev2.seq = Some(8);
+  assert!(client.dispatch_philia_event(&ev2).await.is_some());
+  assert_eq!(client.last_seq(), Some(8));
+}
+
+#[tokio::test]
+async fn test_v41_file_16mib_guard_and_get_file_recursion_cap() {
+  // Create a sparse file > 16 MiB and ensure prepare_file_segment keeps path ref instead of reading bytes.
+  let tmp = std::env::temp_dir().join(format!("philia-rs-big-{}.bin", std::process::id()));
+  {
+    let f = std::fs::File::create(&tmp).unwrap();
+    f.set_len(16 * 1024 * 1024 + 1024).unwrap();
+  }
+  let segs = oicq_to_philia(&[OicqElement::File {
+    file: FileSource::Str(tmp.to_string_lossy().to_string()),
+    name: Some("big.bin".into()),
+    fid: None,
+    md5: None,
+    pid: None,
+    size: None,
+    duration: None,
+  }]);
+  let _ = std::fs::remove_file(&tmp);
+  match &segs[0] {
+    MessageSegment::File(fs) => {
+      assert_eq!(fs.data, FileDataKind::Path);
+      assert!(fs.binary.is_none());
+      assert_eq!(fs.size, Some(16 * 1024 * 1024 + 1024));
+    }
+    other => panic!("expected File segment, got {other:?}"),
+  }
+
+  // get_file returning another FileDataKind::Id must stop after depth=1 and preserve metadata.
+  struct LoopingFileApi(std::sync::atomic::AtomicUsize);
+  #[async_trait::async_trait]
+  impl PhiliaApi for LoopingFileApi {
+    async fn get_file(&self, id: &str) -> Result<FileSegment> {
+      self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+      Ok(FileSegment {
+        data: FileDataKind::Id,
+        name: String::new(),
+        id: Some(format!("{id}-next")),
+        url: None,
+        path: None,
+        binary: None,
+        summary: None,
+        size: None,
+      })
+    }
+    async fn get_version(&self) -> Result<VersionInfo> {
+      unimplemented!()
+    }
+    async fn get_self_info(&self, _: bool) -> Result<SelfInfo> {
+      unimplemented!()
+    }
+    async fn set_self_info(&self, _: Value) -> Result<()> {
+      unimplemented!()
+    }
+    async fn get_user_array(&self, _: bool) -> Result<Vec<UserInfo>> {
+      unimplemented!()
+    }
+    async fn get_group_array(&self, _: bool) -> Result<Vec<PhiliaGroupInfo>> {
+      unimplemented!()
+    }
+    async fn get_group_info(&self, _: &str, _: bool) -> Result<PhiliaGroupInfo> {
+      unimplemented!()
+    }
+    async fn get_group_member_array(&self, _: &str, _: bool) -> Result<Vec<GroupMemberInfo>> {
+      unimplemented!()
+    }
+    async fn get_group_member_info(&self, _: &str, _: &str, _: bool) -> Result<GroupMemberInfo> {
+      unimplemented!()
+    }
+    async fn set_info(&self, _: &str, _: &str, _: Value) -> Result<()> {
+      unimplemented!()
+    }
+    async fn set_group_member_info(&self, _: &str, _: &str, _: Value) -> Result<()> {
+      unimplemented!()
+    }
+    async fn del_user(&self, _: &str, _: bool) -> Result<()> {
+      unimplemented!()
+    }
+    async fn del_group(&self, _: &str, _: bool, _: bool) -> Result<()> {
+      unimplemented!()
+    }
+    async fn del_group_member(&self, _: &str, _: &str, _: bool) -> Result<()> {
+      unimplemented!()
+    }
+    async fn send_msg(&self, _: &str, _: &str, _: Vec<MessageSegment>) -> Result<SendMsgResponse> {
+      unimplemented!()
+    }
+    async fn send_multi_msg(
+      &self,
+      _: &str,
+      _: &str,
+      _: Vec<ForwardNode>,
+    ) -> Result<Vec<SendMsgResponse>> {
+      unimplemented!()
+    }
+    async fn get_msg(&self, _: &str) -> Result<PhiliaEvent> {
+      unimplemented!()
+    }
+    async fn del_msg(&self, _: &str) -> Result<()> {
+      unimplemented!()
+    }
+    async fn get_chat_history(
+      &self,
+      _: &str,
+      _: &str,
+      _: Option<usize>,
+      _: bool,
+    ) -> Result<Vec<PhiliaEvent>> {
+      unimplemented!()
+    }
+    async fn get_request_array(
+      &self,
+      _: Option<&str>,
+      _: Option<usize>,
+    ) -> Result<Vec<PhiliaEvent>> {
+      unimplemented!()
+    }
+    async fn set_request(&self, _: &str, _: bool, _: Option<&str>, _: bool) -> Result<()> {
+      unimplemented!()
+    }
+    async fn call_raw(&self, _: &str, _: Value) -> Result<Value> {
+      unimplemented!()
+    }
+  }
+
+  let api = LoopingFileApi(std::sync::atomic::AtomicUsize::new(0));
+  let elems = philia_to_oicq(
+    Some(&api),
+    "10000",
+    &[MessageSegment::File(FileSegment {
+      data: FileDataKind::Id,
+      name: "orig.txt".into(),
+      id: Some("id-0".into()),
+      url: Some("https://example.com/orig.txt".into()),
+      path: None,
+      binary: None,
+      summary: None,
+      size: Some(1234),
+    })],
+  )
+  .await;
+  assert_eq!(api.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+  match &elems[0] {
+    OicqElement::File {
+      name, size, fid, ..
+    } => {
+      assert_eq!(name.as_deref(), Some("orig.txt"));
+      assert_eq!(*size, Some(1234));
+      assert_eq!(fid.as_deref(), Some("id-0-next"));
+    }
+    other => panic!("expected OicqElement::File, got {other:?}"),
+  }
 }

@@ -547,6 +547,7 @@ pub struct PhiliaEvent {
   pub reaction: Option<MessageReactionData>,
   pub change: Option<Value>,
   pub raw: Option<Value>,
+  pub seq: Option<u64>,
 }
 
 impl PhiliaEvent {
@@ -632,6 +633,8 @@ struct WirePhiliaEvent {
   change: Option<Value>,
   #[serde(skip_serializing_if = "Option::is_none")]
   raw: Option<Value>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  seq: Option<u64>,
 }
 
 impl Serialize for PhiliaEvent {
@@ -683,6 +686,7 @@ impl Serialize for PhiliaEvent {
       reaction: self.reaction.clone(),
       change: self.change.clone(),
       raw: self.raw.clone(),
+      seq: self.seq,
     };
     wire.serialize(serializer)
   }
@@ -716,6 +720,7 @@ impl<'de> Deserialize<'de> for PhiliaEvent {
       reaction: wire.reaction,
       change: wire.change,
       raw: wire.raw,
+      seq: wire.seq,
     })
   }
 }

@@ -20,7 +20,7 @@ WORKDIR /data
 COPY --from=builder /src/target/release/philia-rs /usr/local/bin/philia-rs
 
 VOLUME ["/data"]
-EXPOSE 2530 2538
+EXPOSE 2538
 
 ENTRYPOINT ["/usr/local/bin/philia-rs"]
-CMD ["tui", "--root", "/data"]
+CMD ["list", "--root", "/data"]

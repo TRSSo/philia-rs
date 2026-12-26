@@ -169,6 +169,7 @@ impl<T: MilkyTransport + 'static> MilkyEventConverter<T> {
       reaction: None,
       change: None,
       raw: Some(raw),
+      seq: None,
     })
   }
 
@@ -1138,6 +1139,7 @@ fn base_event(
     reaction: None,
     change: None,
     raw: Some(raw),
+    seq: None,
   }
 }
 

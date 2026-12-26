@@ -59,7 +59,18 @@ pub fn build_api_handle_map(api: Arc<dyn PhiliaApi>, router: Arc<EventRouter>) -
     let router = Arc::clone(&r_sub);
     async move {
       let subs = parse_subscriptions(&params)?;
-      let list = router.receive(subs, endpoint);
+      let resume_from_seq = params.get("resume_from_seq").and_then(Value::as_u64);
+      let list = router.receive(subs, Arc::clone(&endpoint));
+      if let Some(since_seq) = resume_from_seq {
+        let replay_router = Arc::clone(&router);
+        let replay_subs = list.clone();
+        let replay_endpoint = Arc::clone(&endpoint);
+        tokio::spawn(async move {
+          replay_router
+            .replay_missed(since_seq, &replay_subs, replay_endpoint)
+            .await;
+        });
+      }
       serde_json::to_value(list)
         .map_err(|e| PhiliaError::msg(format!("failed to serialize event subscriptions: {e}")))
     }
@@ -380,10 +391,19 @@ impl PhiliaRpcClientConn {
     &self,
     event: Vec<EventSubscription>,
   ) -> Result<Vec<EventSubscription>> {
-    let raw = self
-      .endpoint
-      .request_raw("receiveEvent", json!({ "event": event }))
-      .await?;
+    self.receive_event_with_resume(event, None).await
+  }
+
+  pub async fn receive_event_with_resume(
+    &self,
+    event: Vec<EventSubscription>,
+    resume_from_seq: Option<u64>,
+  ) -> Result<Vec<EventSubscription>> {
+    let mut payload = json!({ "event": event });
+    if let Some(seq) = resume_from_seq {
+      payload["resume_from_seq"] = json!(seq);
+    }
+    let raw = self.endpoint.request_raw("receiveEvent", payload).await?;
     serde_json::from_value(raw)
       .map_err(|e| PhiliaError::msg(format!("failed to deserialize receiveEvent response: {e}")))
   }

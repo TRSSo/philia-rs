@@ -200,6 +200,7 @@ async fn convert_message(
     reaction: None,
     change: None,
     raw: Some(data.clone()),
+    seq: None,
   })
 }
 
@@ -300,6 +301,7 @@ async fn convert_notice(api: &dyn PhiliaApi, data: &Value) -> Result<Option<Phil
     reaction: None,
     change: None,
     raw: Some(data.clone()),
+    seq: None,
   };
 
   match notice_type {
@@ -516,6 +518,7 @@ async fn convert_request(api: &dyn PhiliaApi, data: &Value) -> Result<PhiliaEven
     reaction: None,
     change: None,
     raw: Some(data.clone()),
+    seq: None,
   })
 }
 
@@ -560,6 +563,7 @@ fn convert_meta_event(data: &Value) -> Result<Option<PhiliaEvent>> {
           reaction: None,
           change: None,
           raw: Some(data.clone()),
+          seq: None,
         }));
       }
       Ok(None)

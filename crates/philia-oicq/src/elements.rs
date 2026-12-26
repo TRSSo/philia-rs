@@ -1113,6 +1113,9 @@ pub(crate) fn oicq_button_to_philia(button: &OicqButton) -> ButtonItem {
   }
 }
 
+/// Maximum local file size in bytes that will be read and inlined as base64.
+pub const MAX_INLINE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Helper to build a `FileSegment` from an `OicqElement` file source.
 pub(crate) fn prepare_file_segment(
   source: &FileSource,
@@ -1121,6 +1124,7 @@ pub(crate) fn prepare_file_segment(
   summary: Option<&str>,
   size: Option<u64>,
 ) -> philia_protocol::FileSegment {
+  let mut inferred_size = size;
   let mut seg = if let Some(id) = fid.filter(|s| !s.is_empty()) {
     philia_protocol::FileSegment::from_id(name.unwrap_or_default(), id)
   } else {
@@ -1139,16 +1143,22 @@ pub(crate) fn prepare_file_segment(
         let resolved = philia_util::file_uri_to_path(s);
         let path_str = resolved.to_string_lossy();
         if resolved.exists() {
-          if let Ok(bytes) = std::fs::read(&resolved) {
-            let derived = name.filter(|n| !n.is_empty()).unwrap_or_else(|| {
-              resolved
-                .file_name()
-                .and_then(|f| f.to_str())
-                .unwrap_or_default()
-            });
+          let derived = name.filter(|n| !n.is_empty()).unwrap_or_else(|| {
+            resolved
+              .file_name()
+              .and_then(|f| f.to_str())
+              .unwrap_or_default()
+          });
+          let meta_len = std::fs::metadata(&resolved).ok().map(|m| m.len());
+          if let Some(len) = meta_len {
+            inferred_size = inferred_size.or(Some(len));
+          }
+          if meta_len.is_some_and(|len| len > MAX_INLINE_FILE_BYTES) {
+            philia_protocol::FileSegment::from_path(derived, path_str.as_ref())
+          } else if let Ok(bytes) = std::fs::read(&resolved) {
             philia_protocol::FileSegment::from_binary(derived, encode_bytes_base64(&bytes))
           } else {
-            philia_protocol::FileSegment::from_path(name.unwrap_or_default(), path_str.as_ref())
+            philia_protocol::FileSegment::from_path(derived, path_str.as_ref())
           }
         } else {
           philia_protocol::FileSegment::from_path(name.unwrap_or_default(), path_str.as_ref())
@@ -1157,6 +1167,6 @@ pub(crate) fn prepare_file_segment(
     }
   };
   seg.summary = summary.map(str::to_string);
-  seg.size = size;
+  seg.size = inferred_size;
   seg
 }

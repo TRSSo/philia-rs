@@ -97,6 +97,7 @@ fn make_event(
     reaction: None,
     change: None,
     raw: None,
+    seq: None,
   }
 }
 
@@ -751,4 +752,38 @@ async fn test_trait_plugin_registration_and_app_config_validation() {
   assert_eq!(host.connected_count().await, 1);
   assert!(host.disconnect_client("c1").await);
   assert_eq!(host.connected_count().await, 0);
+}
+
+#[tokio::test]
+async fn test_plugin_host_tracks_last_seq_and_deduplicates() {
+  let host = PluginAppHost::new(PluginAppConfig::new(
+    "dedup-host",
+    "DedupHost",
+    CommandConfig::default(),
+  ))
+  .unwrap();
+  host
+    .connect_client("c-seq", Arc::new(MockApi::default()), make_self())
+    .await;
+
+  let mut ev1 = make_event("message", "user", "u1", None, "hi");
+  ev1.seq = Some(10);
+  assert_eq!(host.last_seq("c-seq").await, None);
+  let _ = host.dispatch_event("c-seq", ev1).await;
+  assert_eq!(host.last_seq("c-seq").await, Some(10));
+
+  // Duplicate and stale seqs must be ignored (return false) and not move cursor backwards.
+  let mut ev_dup = make_event("message", "user", "u1", None, "hi again");
+  ev_dup.seq = Some(10);
+  assert!(!host.dispatch_event("c-seq", ev_dup).await);
+  let mut ev_old = make_event("message", "user", "u1", None, "old");
+  ev_old.seq = Some(5);
+  assert!(!host.dispatch_event("c-seq", ev_old).await);
+  assert_eq!(host.last_seq("c-seq").await, Some(10));
+
+  // Advancing seq updates last_seq.
+  let mut ev_new = make_event("message", "user", "u1", None, "new");
+  ev_new.seq = Some(11);
+  let _ = host.dispatch_event("c-seq", ev_new).await;
+  assert_eq!(host.last_seq("c-seq").await, Some(11));
 }

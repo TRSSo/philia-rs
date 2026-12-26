@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::sync::Arc;
+use tokio::sync::Mutex;
 
 use philia_protocol::types::{PhiliaApi, PhiliaEvent, SelfInfo};
 use philia_util::Result;
@@ -36,6 +38,7 @@ pub struct PluginAppHost {
   pub global_ctx: GlobalContext,
   pub manager: PluginManager,
   pub dispatcher: EventDispatcher,
+  last_seq: Mutex<HashMap<String, u64>>,
 }
 
 impl PluginAppHost {
@@ -50,6 +53,7 @@ impl PluginAppHost {
       global_ctx,
       manager,
       dispatcher,
+      last_seq: Mutex::new(HashMap::new()),
     })
   }
 
@@ -59,6 +63,10 @@ impl PluginAppHost {
 
   pub async fn stop(&self) {
     self.manager.exec_stop().await;
+  }
+
+  pub async fn last_seq(&self, client_id: &str) -> Option<u64> {
+    self.last_seq.lock().await.get(client_id).copied()
   }
 
   pub async fn connect_client(
@@ -103,6 +111,15 @@ impl PluginAppHost {
       warn!(client_id = %client_id, "received event for unknown client");
       return false;
     };
+    if let Some(seq) = event.seq {
+      let mut seq_map = self.last_seq.lock().await;
+      if let Some(&prev) = seq_map.get(client_id)
+        && seq <= prev
+      {
+        return false;
+      }
+      seq_map.insert(client_id.to_string(), seq);
+    }
     if self.manager.has_disabled_plugins() {
       let mws = self.manager.active_middlewares();
       let cmds = self.manager.active_commands();

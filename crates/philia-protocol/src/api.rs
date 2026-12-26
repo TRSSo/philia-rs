@@ -46,9 +46,19 @@ impl<E: RpcEndpoint> RpcApiClient<E> {
     &self,
     event: Vec<EventSubscription>,
   ) -> Result<Vec<EventSubscription>> {
-    self
-      .call_typed("receiveEvent", json!({ "event": event }))
-      .await
+    self.receive_event_with_resume(event, None).await
+  }
+
+  pub async fn receive_event_with_resume(
+    &self,
+    event: Vec<EventSubscription>,
+    resume_from_seq: Option<u64>,
+  ) -> Result<Vec<EventSubscription>> {
+    let mut payload = json!({ "event": event });
+    if let Some(seq) = resume_from_seq {
+      payload["resume_from_seq"] = json!(seq);
+    }
+    self.call_typed("receiveEvent", payload).await
   }
 
   pub async fn unreceive_event(
