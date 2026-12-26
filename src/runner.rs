@@ -497,7 +497,19 @@ pub struct LaunchWebUiOptions {
   pub host: String,
   pub port: u16,
   pub token: Option<String>,
+  pub config: Option<PathBuf>,
+  pub static_dir: Option<PathBuf>,
+  pub native: bool,
   pub print_only: bool,
+}
+
+fn node_available() -> bool {
+  std::process::Command::new("node")
+    .arg("--version")
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .status()
+    .is_ok_and(|s| s.success())
 }
 
 pub async fn launch_webui_console(opts: &LaunchWebUiOptions) -> Result<()> {
@@ -505,15 +517,49 @@ pub async fn launch_webui_console(opts: &LaunchWebUiOptions) -> Result<()> {
     .root
     .canonicalize()
     .unwrap_or_else(|_| opts.root.clone());
-  let Some(entry) = resolve_webui_entrypoint(&root_abs) else {
-    return Err(PhiliaError::msg(format!(
-      "Philia-WebUI is not installed in {}. Install it with:\n  git clone -b lib https://github.com/TRSSo/Philia-WebUI.git {}/plugin/Philia-WebUI\n  pnpm --dir {}/plugin/Philia-WebUI install --prod",
-      root_abs.display(),
-      root_abs.display(),
-      root_abs.display()
-    )));
-  };
 
+  let entry = if opts.native {
+    None
+  } else {
+    resolve_webui_entrypoint(&root_abs)
+  };
+  let use_native = opts.native || entry.is_none() || !node_available();
+
+  if use_native {
+    let cfg_path =
+      crate::webui_native::resolve_webui_config_path(&root_abs, opts.config.as_deref());
+    let cfg = crate::webui_native::load_or_init_webui_config(&cfg_path);
+    let host = if opts.host.trim().is_empty() {
+      cfg.host
+    } else {
+      opts.host.clone()
+    };
+    let port = if opts.port == 0 { cfg.port } else { opts.port };
+    let token = opts
+      .token
+      .clone()
+      .filter(|s| !s.trim().is_empty())
+      .or(cfg.token);
+    let static_dir = crate::webui_native::resolve_default_static_dir(
+      &root_abs,
+      opts.static_dir.as_deref().or(cfg.static_dir.as_deref()),
+    );
+
+    if opts.print_only {
+      println!("WebUI mode: native");
+      println!("Config: {}", cfg_path.display());
+      if let Some(ref sd) = static_dir {
+        println!("Static dir: {}", sd.display());
+      }
+      println!("URL: http://{host}:{port}");
+      return Ok(());
+    }
+
+    return crate::webui_native::run_native_webui_server(&root_abs, &host, port, token, static_dir)
+      .await;
+  }
+
+  let entry = entry.expect("entry must exist when not using native mode");
   let mut args = vec![
     entry.to_string_lossy().to_string(),
     "--root".to_string(),
@@ -531,6 +577,7 @@ pub async fn launch_webui_console(opts: &LaunchWebUiOptions) -> Result<()> {
   }
 
   if opts.print_only {
+    println!("WebUI mode: node");
     println!("WebUI entrypoint: {}", entry.display());
     println!("URL: http://{}:{}", opts.host, opts.port);
     return Ok(());

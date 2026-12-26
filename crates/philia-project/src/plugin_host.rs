@@ -1089,6 +1089,16 @@ async fn main() -> ExitCode {{
   std::fs::write(target_dir.join("src").join("main.rs"), main_rs)
     .map_err(|e| PhiliaError::msg(format!("failed to write src/main.rs: {e}")))?;
 
+  let philia_yml = format!(
+    "# yaml-language-server: $schema=https://p.trss.me/schema/philia-manifest.schema.json\n\
+name: {name}\n\
+version: 0.0.1\n\
+description: {desc}\n\
+role: {role_str}\n"
+  );
+  std::fs::write(target_dir.join("philia.yml"), philia_yml)
+    .map_err(|e| PhiliaError::msg(format!("failed to write philia.yml: {e}")))?;
+
   if opts.role == ProjectKind::App {
     let lib_dir = target_dir.join("lib");
     std::fs::create_dir_all(&lib_dir)

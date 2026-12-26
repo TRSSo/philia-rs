@@ -64,8 +64,10 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+exclude = [".github/", ".gitignore", ".dockerignore", "Dockerfile", "rustfmt.toml"]
 
 [dependencies]
+axum.workspace = true
 clap.workspace = true
 tokio.workspace = true
 tracing.workspace = true

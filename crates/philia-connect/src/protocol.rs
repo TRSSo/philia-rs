@@ -1,10 +1,11 @@
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use philia_util::{PhiliaError, Result, new_ulid};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::encoder::{EncodersConfig, FlexibleValue};
 
@@ -16,6 +17,79 @@ pub const STATUS_ASYNC: u8 = 2;
 pub const STATUS_ERROR: u8 = 3;
 
 pub type LifecycleCallback = Arc<dyn Fn() + Send + Sync>;
+
+static PROCESS_BOOT_ID: OnceLock<String> = OnceLock::new();
+
+/// Returns a stable per-process ULID identifying this runtime instance.
+pub fn process_boot_id() -> &'static str {
+  PROCESS_BOOT_ID.get_or_init(new_ulid).as_str()
+}
+
+/// Constant-time string equality check to reduce timing side channels on token verification.
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+  let ab = a.as_bytes();
+  let bb = b.as_bytes();
+  if ab.len() != bb.len() {
+    return false;
+  }
+  let mut diff = 0u8;
+  for (&x, &y) in ab.iter().zip(bb.iter()) {
+    diff |= x ^ y;
+  }
+  diff == 0
+}
+
+/// Compute lowercase hex-encoded HMAC-SHA256 using RFC 2104 ipad/opad construction.
+pub fn hmac_sha256_hex(key: &str, message: &str) -> String {
+  const BLOCK_SIZE: usize = 64;
+  let key_bytes = key.as_bytes();
+  let mut padded = [0u8; BLOCK_SIZE];
+  if key_bytes.len() > BLOCK_SIZE {
+    let hashed = Sha256::digest(key_bytes);
+    padded[..hashed.len()].copy_from_slice(&hashed);
+  } else {
+    padded[..key_bytes.len()].copy_from_slice(key_bytes);
+  }
+
+  let mut ipad = [0x36u8; BLOCK_SIZE];
+  let mut opad = [0x5cu8; BLOCK_SIZE];
+  for i in 0..BLOCK_SIZE {
+    ipad[i] ^= padded[i];
+    opad[i] ^= padded[i];
+  }
+
+  let mut inner = Sha256::new();
+  inner.update(ipad);
+  inner.update(message.as_bytes());
+  let inner_hash = inner.finalize();
+
+  let mut outer = Sha256::new();
+  outer.update(opad);
+  outer.update(inner_hash);
+  let outer_hash = outer.finalize();
+
+  let mut out = String::with_capacity(outer_hash.len() * 2);
+  for b in outer_hash {
+    out.push_str(&format!("{b:02x}"));
+  }
+  out
+}
+
+/// Redact `access_token` query parameter values from a URI/URL string for safe logging.
+pub fn redact_query_token(uri: &str) -> String {
+  let Some((path, query)) = uri.split_once('?') else {
+    return uri.to_string();
+  };
+  let redacted: Vec<String> = query
+    .split('&')
+    .map(|pair| match pair.split_once('=') {
+      Some(("access_token", _)) => "access_token=[REDACTED]".to_string(),
+      Some(("token", _)) => "token=[REDACTED]".to_string(),
+      _ => pair.to_string(),
+    })
+    .collect();
+  format!("{path}?{}", redacted.join("&"))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -33,6 +107,10 @@ pub struct MetaInfo {
   pub version: u32,
   pub encode: Vec<String>,
   pub verify: Vec<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub boot_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub auth: Option<String>,
 }
 
 impl MetaInfo {
@@ -44,6 +122,8 @@ impl MetaInfo {
       version: PROTOCOL_VERSION,
       encode: cfg.encode,
       verify: cfg.verify,
+      boot_id: Some(process_boot_id().to_string()),
+      auth: None,
     }
   }
 
@@ -53,6 +133,16 @@ impl MetaInfo {
 
   pub fn default_server() -> Self {
     Self::new("Server", false)
+  }
+
+  pub fn with_boot_id(mut self, boot_id: Option<String>) -> Self {
+    self.boot_id = boot_id;
+    self
+  }
+
+  pub fn with_auth(mut self, auth: Option<String>) -> Self {
+    self.auth = auth;
+    self
   }
 
   pub fn encoders_config(&self) -> EncodersConfig {
@@ -85,6 +175,7 @@ pub struct ConnectOptions {
   pub timeout: TimeoutConfig,
   pub compress: bool,
   pub emit_async_ack: bool,
+  pub access_token: Option<String>,
   pub on_connected: Option<LifecycleCallback>,
   pub on_closed: Option<LifecycleCallback>,
   pub frame_observer: Option<FrameObserver>,
@@ -97,6 +188,7 @@ impl fmt::Debug for ConnectOptions {
       .field("timeout", &self.timeout)
       .field("compress", &self.compress)
       .field("emit_async_ack", &self.emit_async_ack)
+      .field("access_token", &self.access_token.is_some())
       .field("on_connected", &self.on_connected.is_some())
       .field("on_closed", &self.on_closed.is_some())
       .field("frame_observer", &self.frame_observer.is_some())
@@ -111,6 +203,7 @@ impl Default for ConnectOptions {
       timeout: TimeoutConfig::default(),
       compress: false,
       emit_async_ack: false,
+      access_token: None,
       on_connected: None,
       on_closed: None,
       frame_observer: None,
@@ -139,6 +232,11 @@ impl ConnectOptions {
 
   pub fn with_emit_async_ack(mut self, emit: bool) -> Self {
     self.emit_async_ack = emit;
+    self
+  }
+
+  pub fn with_access_token(mut self, token: Option<impl Into<String>>) -> Self {
+    self.access_token = token.map(Into::into).filter(|s| !s.is_empty());
     self
   }
 

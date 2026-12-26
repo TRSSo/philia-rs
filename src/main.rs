@@ -48,6 +48,15 @@ enum Commands {
     /// Optional Bearer access token override
     #[arg(long)]
     token: Option<String>,
+    /// Optional path to WebUI config.yml (defaults to Project/WebUI/config.yml)
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Optional static frontend directory (defaults to plugin/Philia-WebUI/dist)
+    #[arg(long)]
+    static_dir: Option<PathBuf>,
+    /// Run built-in native Rust WebUI server without Node.js
+    #[arg(long)]
+    native: bool,
     /// Resolve and print the WebUI entrypoint and URL without spawning the server
     #[arg(long)]
     print_only: bool,
@@ -215,6 +224,9 @@ async fn run_cli(cli: Cli) -> Result<()> {
       host,
       port,
       token,
+      config,
+      static_dir,
+      native,
       print_only,
     }) => {
       launch_webui_console(&LaunchWebUiOptions {
@@ -222,6 +234,9 @@ async fn run_cli(cli: Cli) -> Result<()> {
         host,
         port,
         token,
+        config,
+        static_dir,
+        native,
         print_only,
       })
       .await

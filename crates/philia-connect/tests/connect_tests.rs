@@ -1521,3 +1521,166 @@ async fn test_overlong_unix_socket_fallback_and_symlink_ancestor_roundtrip() {
   );
   let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn auth_helpers_and_boot_id() {
+  use philia_connect::{constant_time_eq, hmac_sha256_hex, process_boot_id, redact_query_token};
+  let id1 = process_boot_id();
+  let id2 = process_boot_id();
+  assert!(!id1.is_empty());
+  assert_eq!(id1, id2);
+  assert!(constant_time_eq("secret", "secret"));
+  assert!(!constant_time_eq("secret", "secreu"));
+  assert!(!constant_time_eq("secret", "short"));
+  let mac = hmac_sha256_hex("key", "msg");
+  assert_eq!(mac.len(), 64);
+  assert_eq!(mac, hmac_sha256_hex("key", "msg"));
+  assert_ne!(mac, hmac_sha256_hex("key2", "msg"));
+  assert_eq!(
+    redact_query_token("/ws?access_token=topsecret&foo=bar"),
+    "/ws?access_token=[REDACTED]&foo=bar"
+  );
+  assert_eq!(redact_query_token("/ws?token=abc"), "/ws?token=[REDACTED]");
+}
+
+#[tokio::test]
+async fn websocket_access_token_enforced() {
+  use philia_connect::{ConnectOptions, RpcEndpoint, WsClient, WsServer};
+  let srv = WsServer::new(
+    HandleMap::new(),
+    ConnectOptions::default().with_access_token(Some("tok123")),
+    None,
+  );
+  let addr = srv.listen("127.0.0.1:0").await.unwrap();
+  let url = format!("ws://{addr}");
+
+  // Missing token rejected
+  let cli_missing = WsClient::new(HandleMap::new(), ConnectOptions::default());
+  assert!(cli_missing.connect(&url).await.is_err());
+
+  // Wrong token rejected
+  let cli_wrong = WsClient::new(
+    HandleMap::new(),
+    ConnectOptions::default().with_access_token(Some("wrong")),
+  );
+  assert!(cli_wrong.connect(&url).await.is_err());
+
+  // Matching token succeeds
+  let cli_ok = WsClient::new(
+    HandleMap::new(),
+    ConnectOptions::default().with_access_token(Some("tok123")),
+  );
+  cli_ok.connect(&url).await.unwrap();
+  assert!(cli_ok.is_open());
+
+  cli_ok.close().await;
+  srv.close().await;
+}
+
+#[tokio::test]
+async fn socket_access_token_enforced() {
+  let root = std::env::temp_dir().join(format!(
+    "philia-sock-auth-{}",
+    std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .unwrap()
+      .as_nanos()
+  ));
+  std::fs::create_dir_all(&root).unwrap();
+  let sock_path = root.join("auth.sock");
+  let target = sock_path.to_string_lossy().to_string();
+
+  let server_handles = HandleMap::new();
+  server_handles.set("ping", |_data, _meta| Box::pin(async { Ok(json!("pong")) }));
+  let srv = SocketServer::new(
+    server_handles,
+    ConnectOptions::default().with_access_token(Some("sock-secret")),
+    None,
+  );
+  srv.listen(&target).await.unwrap();
+
+  let cli_bad = SocketClient::new(
+    HandleMap::new(),
+    ConnectOptions::default().with_access_token(Some("bad")),
+  );
+  let bad_res = cli_bad.connect(&target).await;
+  assert!(bad_res.is_err() || cli_bad.request_raw("ping", Value::Null).await.is_err());
+
+  let cli_ok = SocketClient::new(
+    HandleMap::new(),
+    ConnectOptions::default().with_access_token(Some("sock-secret")),
+  );
+  cli_ok.connect(&target).await.unwrap();
+  assert_eq!(
+    cli_ok.request_raw("ping", Value::Null).await.unwrap(),
+    json!("pong")
+  );
+
+  cli_ok.close().await;
+  srv.close().await;
+  let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn http_sse_events_publish_and_resync() {
+  use philia_connect::HttpRpcServer;
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+  let srv = HttpRpcServer::from_defaults(HandleMap::new())
+    .with_path(Some("/api"))
+    .with_access_token(Some("sse-tok"));
+  let addr = srv.start("127.0.0.1:0").await.unwrap();
+
+  // Unauthorized rejected with 401
+  let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+  stream
+    .write_all(b"GET /api/events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    .await
+    .unwrap();
+  let mut buf = vec![0u8; 512];
+  let n = stream.read(&mut buf).await.unwrap();
+  let resp = String::from_utf8_lossy(&buf[..n]);
+  assert!(resp.contains("401"), "expected 401, got: {resp}");
+
+  // Publish an event and read it via SSE stream
+  let seq = srv.publish_event("receiveEvent", json!({ "ok": true }));
+  assert!(seq >= 1);
+
+  let mut sse_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+  sse_stream
+    .write_all(
+      b"GET /api/events?resume_from_seq=0 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer sse-tok\r\n\r\n",
+    )
+    .await
+    .unwrap();
+  let mut body = String::new();
+  let mut sse_buf = vec![0u8; 2048];
+  let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+  while !body.contains("receiveEvent") {
+    let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+    assert!(
+      !remain.is_zero(),
+      "timed out waiting for SSE event; got: {body}"
+    );
+    let n = tokio::time::timeout(remain, sse_stream.read(&mut sse_buf))
+      .await
+      .expect("SSE read timeout")
+      .unwrap();
+    if n == 0 {
+      break;
+    }
+    body.push_str(&String::from_utf8_lossy(&sse_buf[..n]));
+  }
+  drop(sse_stream);
+  assert!(body.contains("200 OK"), "expected 200 OK, got: {body}");
+  assert!(
+    body.contains("text/event-stream"),
+    "expected text/event-stream, got: {body}"
+  );
+  assert!(
+    body.contains("receiveEvent"),
+    "expected replayed event in body, got: {body}"
+  );
+
+  srv.stop().await;
+}

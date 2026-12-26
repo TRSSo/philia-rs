@@ -10,6 +10,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::{HeaderValue, header};
 use tokio_tungstenite::{WebSocketStream, connect_async};
 use tracing::{debug, warn};
 
@@ -304,7 +306,15 @@ impl WsClient {
     url: &str,
     on_close: Option<Box<dyn FnOnce() + Send>>,
   ) -> Result<()> {
-    let (mut ws, _resp) = connect_async(url)
+    let mut req = url
+      .into_client_request()
+      .map_err(|e| PhiliaError::new("ConnectError", format!("Invalid WS URL {url}: {e}")))?;
+    if let Some(token) = self.opts.access_token.as_deref().filter(|s| !s.is_empty()) {
+      let hv = HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|e| PhiliaError::new("ConnectError", format!("Invalid access token: {e}")))?;
+      req.headers_mut().insert(header::AUTHORIZATION, hv);
+    }
+    let (mut ws, _resp) = connect_async(req)
       .await
       .map_err(|e| PhiliaError::new("ConnectError", format!("WS connect {url} failed: {e}")))?;
 

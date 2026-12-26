@@ -248,6 +248,25 @@ pub async fn philia_to_ob11(
           summary.push_str(&format!("[回复: {mid}]"));
         }
       }
+      MessageSegment::Forward { data, id, nodes } => {
+        if data == "id"
+          && let Some(fid) = id
+        {
+          after.push(Ob11Segment::new(
+            "forward",
+            serde_json::json!({ "id": fid }),
+          ));
+          summary.push_str(&format!("[合并转发: {fid}]"));
+        } else if let Some(list) = nodes {
+          after.push(Ob11Segment::new(
+            "forward",
+            serde_json::json!({ "nodes": list }),
+          ));
+          summary.push_str(&format!("[合并转发: {}条]", list.len()));
+        } else {
+          summary.push_str("[合并转发]");
+        }
+      }
       MessageSegment::Extend { extend, data } => {
         if let Some(ext_type) = extend.strip_prefix("OneBotv11.")
           && (Ob11Segment::is_extend_type(ext_type) || ext_type == "forward")

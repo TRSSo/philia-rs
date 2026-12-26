@@ -234,6 +234,27 @@ impl PluginBuilder {
     self
   }
 
+  pub fn command_with_permission<F, Fut>(
+    mut self,
+    matcher: CommandMatcher,
+    scene: Option<&str>,
+    permission: PermissionLevel,
+    handler: F,
+  ) -> Self
+  where
+    F: Fn(PluginContext, CommandMatch) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+  {
+    self.def.commands.push(CommandDef {
+      matcher,
+      event_type: "message".to_string(),
+      scene: scene.map(ToString::to_string),
+      permission: Some(permission),
+      handler: Arc::new(move |ctx, m| Box::pin(handler(ctx, m))),
+    });
+    self
+  }
+
   pub fn command_exact<F, Fut>(
     self,
     cmd: impl Into<String>,

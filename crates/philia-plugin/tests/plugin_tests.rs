@@ -787,3 +787,123 @@ async fn test_plugin_host_tracks_last_seq_and_deduplicates() {
   let _ = host.dispatch_event("c-seq", ev_new).await;
   assert_eq!(host.last_seq("c-seq").await, Some(11));
 }
+
+#[tokio::test]
+async fn kv_store_policy_persistence_and_permissions() {
+  use philia_plugin::testing::TestHost;
+  use philia_plugin::{CommandMatcher, KvStore, PermissionLevel, PluginBuilder, SubPluginPolicy};
+  use philia_protocol::{GroupMemberInfo, MemberRole, MessageSegment};
+  use serde_json::json;
+
+  let root = std::env::temp_dir().join(format!(
+    "philia-plugin-policy-{}",
+    std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .unwrap()
+      .as_nanos()
+  ));
+  std::fs::create_dir_all(&root).unwrap();
+
+  // KvStore atomic persistence
+  let kv = KvStore::open(root.join("kv.json"));
+  kv.set("counter", json!(42)).unwrap();
+  let kv_reloaded = KvStore::open(root.join("kv.json"));
+  assert_eq!(kv_reloaded.get("counter"), Some(json!(42)));
+  assert!(kv_reloaded.delete("counter").unwrap());
+  assert_eq!(kv_reloaded.get("counter"), None);
+
+  // Policy enable_groups / disable_groups (deny overrides allow)
+  let p = SubPluginPolicy {
+    enabled: true,
+    enable_groups: vec!["g1".into(), "g2".into()],
+    disable_groups: vec!["g2".into()],
+    config: json!({ "mode": "strict" }),
+  };
+  assert!(p.is_allowed_in_group(Some("g1")));
+  assert!(!p.is_allowed_in_group(Some("g2")));
+  assert!(!p.is_allowed_in_group(Some("g3")));
+  assert!(p.is_allowed_in_group(None));
+
+  // Persist and reload plugins.yml
+  let policy_path = root.join("data").join("plugins.yml");
+  let mut host = TestHost::new();
+  host
+    .manager
+    .attach_policy_path(policy_path.clone())
+    .unwrap();
+  host.register(
+    PluginBuilder::new("perm-demo", "tests permissions")
+      .command_with_permission(
+        CommandMatcher::Exact("adminonly".to_string()),
+        None,
+        PermissionLevel::Admin,
+        |ctx, _args| async move {
+          ctx.reply(vec![MessageSegment::text("admin-ok")]).await?;
+          Ok(())
+        },
+      )
+      .build(),
+  );
+  host
+    .manager
+    .set_sub_plugin_enabled("perm-demo", false)
+    .await
+    .unwrap();
+  assert!(policy_path.is_file());
+
+  let host2 = TestHost::new();
+  host2.manager.load_policies_from(&policy_path).unwrap();
+  let snap = host2.manager.policy_snapshot();
+  assert_eq!(snap.get("perm-demo").map(|p| p.enabled), Some(false));
+
+  // PermissionLevel enforcement via TestHost
+  let mut th = TestHost::new();
+  th.register(
+    PluginBuilder::new("gate", "permission gate")
+      .command_with_permission(
+        CommandMatcher::Exact("secret".to_string()),
+        None,
+        PermissionLevel::Admin,
+        |ctx, _args| async move {
+          ctx.reply(vec![MessageSegment::text("granted")]).await?;
+          Ok(())
+        },
+      )
+      .build(),
+  );
+
+  let member = GroupMemberInfo {
+    id: "u1".to_string(),
+    name: "Member".to_string(),
+    card: String::new(),
+    role: Some(MemberRole::Member),
+    avatar: None,
+    title: None,
+    remark: None,
+    block: None,
+    mute_time: None,
+    extra: Default::default(),
+  };
+  let admin = GroupMemberInfo {
+    id: "u2".to_string(),
+    name: "Admin".to_string(),
+    card: String::new(),
+    role: Some(MemberRole::Admin),
+    avatar: None,
+    title: None,
+    remark: None,
+    block: None,
+    mute_time: None,
+    extra: Default::default(),
+  };
+
+  th.send_group_message_with_member("u1", "g1", member, "/secret ok")
+    .await;
+  assert!(th.sent_messages().is_empty());
+
+  th.send_group_message_with_member("u2", "g1", admin, "/secret ok")
+    .await;
+  assert_eq!(th.sent_messages().len(), 1);
+
+  let _ = std::fs::remove_dir_all(&root);
+}

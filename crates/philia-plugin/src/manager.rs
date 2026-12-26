@@ -1,8 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock as StdRwLock};
 
 use philia_util::{PhiliaError, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tracing::{debug, error};
@@ -12,6 +14,55 @@ use crate::types::{
   CommandDef, EventDef, LifecycleBaseHandler, LifecycleGlobalHandler, MiddlewareDef, Plugin,
   PluginDef, ScheduleDef,
 };
+
+fn default_true() -> bool {
+  true
+}
+
+/// Persistent per-sub-plugin policy stored in `<project_dir>/data/plugins.yml`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubPluginPolicy {
+  #[serde(default = "default_true")]
+  pub enabled: bool,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub enable_groups: Vec<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub disable_groups: Vec<String>,
+  #[serde(default, skip_serializing_if = "Value::is_null")]
+  pub config: Value,
+}
+
+impl Default for SubPluginPolicy {
+  fn default() -> Self {
+    Self {
+      enabled: true,
+      enable_groups: Vec::new(),
+      disable_groups: Vec::new(),
+      config: Value::Null,
+    }
+  }
+}
+
+impl SubPluginPolicy {
+  /// Check whether this plugin is allowed to run for the given optional group ID.
+  /// When `group_id` is `Some`, `disable_groups` always overrides `enable_groups`.
+  pub fn is_allowed_in_group(&self, group_id: Option<&str>) -> bool {
+    let Some(gid) = group_id.filter(|s| !s.is_empty()) else {
+      return self.enabled;
+    };
+    if !self.enabled {
+      return false;
+    }
+    if self.disable_groups.iter().any(|g| g == gid) {
+      return false;
+    }
+    if !self.enable_groups.is_empty() && !self.enable_groups.iter().any(|g| g == gid) {
+      return false;
+    }
+    true
+  }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -73,6 +124,8 @@ pub struct PluginManager {
   pub ctx: GlobalContext,
   plugins: Vec<PluginDef>,
   disabled: StdRwLock<HashSet<String>>,
+  policy_path: StdRwLock<Option<PathBuf>>,
+  policies: StdRwLock<BTreeMap<String, SubPluginPolicy>>,
   pub commands: Vec<RegisteredCommand>,
   pub middlewares: Vec<RegisteredMiddleware>,
   pub events: Vec<RegisteredEvent>,
@@ -96,6 +149,8 @@ impl PluginManager {
       ctx,
       plugins: Vec::new(),
       disabled: StdRwLock::new(HashSet::new()),
+      policy_path: StdRwLock::new(None),
+      policies: StdRwLock::new(BTreeMap::new()),
       commands: Vec::new(),
       middlewares: Vec::new(),
       events: Vec::new(),
@@ -106,6 +161,127 @@ impl PluginManager {
       close_hooks: Vec::new(),
       schedule_tasks: Mutex::new(Vec::new()),
     }
+  }
+
+  /// Attach `<project_dir>/data/plugins.yml` for atomic policy persistence and restore saved policies.
+  pub fn attach_policy_path(&self, path: impl Into<PathBuf>) -> Result<()> {
+    let p = path.into();
+    {
+      let mut slot = self
+        .policy_path
+        .write()
+        .map_err(|_| PhiliaError::msg("policy_path lock poisoned"))?;
+      *slot = Some(p.clone());
+    }
+    if p.is_file() {
+      self.load_policies_from(&p)?;
+    }
+    Ok(())
+  }
+
+  pub fn load_policies_from(&self, path: &Path) -> Result<()> {
+    let content = std::fs::read_to_string(path)
+      .map_err(|e| PhiliaError::msg(format!("failed to read {}: {e}", path.display())))?;
+    let loaded: BTreeMap<String, SubPluginPolicy> = serde_yaml_ng::from_str(&content)
+      .map_err(|e| PhiliaError::msg(format!("invalid YAML in {}: {e}", path.display())))?;
+    let mut disabled = self
+      .disabled
+      .write()
+      .map_err(|_| PhiliaError::msg("sub-plugin lock poisoned"))?;
+    let mut policies = self
+      .policies
+      .write()
+      .map_err(|_| PhiliaError::msg("policies lock poisoned"))?;
+    for (name, policy) in loaded {
+      if !policy.enabled {
+        disabled.insert(name.clone());
+      } else {
+        disabled.remove(&name);
+      }
+      policies.insert(name, policy);
+    }
+    Ok(())
+  }
+
+  pub fn save_policies(&self) -> Result<()> {
+    let path_opt = self
+      .policy_path
+      .read()
+      .map_err(|_| PhiliaError::msg("policy_path lock poisoned"))?
+      .clone();
+    let Some(path) = path_opt else {
+      return Ok(());
+    };
+    let snapshot = self
+      .policies
+      .read()
+      .map_err(|_| PhiliaError::msg("policies lock poisoned"))?
+      .clone();
+    if let Some(parent) = path.parent()
+      && !parent.as_os_str().is_empty()
+    {
+      std::fs::create_dir_all(parent).map_err(|e| {
+        PhiliaError::msg(format!(
+          "failed to create policy dir {}: {e}",
+          parent.display()
+        ))
+      })?;
+    }
+    let tmp = path.with_extension("yml.tmp");
+    let yaml = serde_yaml_ng::to_string(&snapshot)
+      .map_err(|e| PhiliaError::msg(format!("failed to serialize plugin policies: {e}")))?;
+    std::fs::write(&tmp, yaml).map_err(|e| {
+      PhiliaError::msg(format!(
+        "failed to write temp policy {}: {e}",
+        tmp.display()
+      ))
+    })?;
+    std::fs::rename(&tmp, &path)
+      .map_err(|e| PhiliaError::msg(format!("failed to persist policy {}: {e}", path.display())))?;
+    Ok(())
+  }
+
+  pub fn policy_snapshot(&self) -> BTreeMap<String, SubPluginPolicy> {
+    self.policies.read().map(|g| g.clone()).unwrap_or_default()
+  }
+
+  pub fn get_sub_plugin_policy(&self, name: &str) -> SubPluginPolicy {
+    self
+      .policies
+      .read()
+      .ok()
+      .and_then(|g| g.get(name).cloned())
+      .unwrap_or_else(|| SubPluginPolicy {
+        enabled: self.is_plugin_enabled(name),
+        ..Default::default()
+      })
+  }
+
+  pub fn set_sub_plugin_policy(
+    &self,
+    name: impl Into<String>,
+    policy: SubPluginPolicy,
+  ) -> Result<()> {
+    let key = name.into();
+    {
+      let mut disabled = self
+        .disabled
+        .write()
+        .map_err(|_| PhiliaError::msg("sub-plugin lock poisoned"))?;
+      if policy.enabled {
+        disabled.remove(&key);
+      } else {
+        disabled.insert(key.clone());
+      }
+    }
+    {
+      let mut policies = self
+        .policies
+        .write()
+        .map_err(|_| PhiliaError::msg("policies lock poisoned"))?;
+      policies.insert(key, policy);
+    }
+    self.save_policies()
   }
 
   pub fn register(&mut self, plugin: PluginDef) {
@@ -221,6 +397,16 @@ impl PluginManager {
         set.insert(plugin.name.clone())
       }
     };
+
+    {
+      let mut policies = self
+        .policies
+        .write()
+        .map_err(|_| PhiliaError::msg("policies lock poisoned"))?;
+      let entry = policies.entry(plugin.name.clone()).or_default();
+      entry.enabled = enabled;
+    }
+    self.save_policies()?;
 
     if changed {
       let had_running_schedules = self.active_schedule_count().await > 0;

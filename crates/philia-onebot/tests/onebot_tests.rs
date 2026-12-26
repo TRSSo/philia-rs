@@ -471,7 +471,7 @@ fn app_ob11_to_philia_media_kinds() {
   );
   assert!(matches!(&segs[4], MessageSegment::Extend { extend, .. } if extend == "OneBotv11.face"));
   assert!(
-    matches!(&segs[5], MessageSegment::Extend { extend, .. } if extend == "OneBotv11.forward")
+    matches!(&segs[5], MessageSegment::Forward { data, id, .. } if data == "id" && id.as_deref() == Some("fwd-1"))
   );
   assert!(summary.contains("[图片][语音][视频][文件]"));
 }
@@ -1286,4 +1286,53 @@ async fn canonical_philia_notice_scenes_and_impl_extend_api_compat() {
   assert_eq!(calls[2].0, "group_poke");
   assert_eq!(calls[2].1["group_id"], 30003);
   assert_eq!(calls[2].1["user_id"], 20002);
+}
+
+#[tokio::test]
+async fn canonical_forward_segment_roundtrip() {
+  use philia_onebot::app::message::ob11_to_philia;
+  use philia_onebot::impl_side::message::philia_to_ob11;
+  use philia_onebot::types::Ob11Message;
+  use philia_protocol::{ForwardNode, MessageSegment, UserInfo};
+
+  let api = MockPhiliaApi::default();
+
+  // Forward by id
+  let id_seg = MessageSegment::forward_id("fwd-123");
+  let (ob11_id, _summary) = philia_to_ob11(&api, "private", "10001", &[id_seg])
+    .await
+    .unwrap();
+  assert_eq!(ob11_id[0].seg_type, "forward");
+  assert_eq!(ob11_id[0].data["id"], "fwd-123");
+  let (back_id, _) = ob11_to_philia(&Ob11Message::Array(ob11_id));
+  assert!(matches!(
+    &back_id[0],
+    MessageSegment::Forward { data, id, .. } if data == "id" && id.as_deref() == Some("fwd-123")
+  ));
+
+  // Nested forward nodes
+  let nodes = vec![ForwardNode {
+    user: Some(UserInfo {
+      id: "10002".to_string(),
+      name: "Alice".to_string(),
+      avatar: None,
+      remark: None,
+      block: None,
+      extra: Default::default(),
+    }),
+    group: None,
+    summary: None,
+    message: vec![MessageSegment::text("nested hello")],
+    time: Some(1_700_000_000),
+  }];
+  let node_seg = MessageSegment::forward_nodes(nodes);
+  let (ob11_nodes, _) = philia_to_ob11(&api, "group", "30003", &[node_seg])
+    .await
+    .unwrap();
+  assert_eq!(ob11_nodes[0].seg_type, "forward");
+  let (back_nodes, _) = ob11_to_philia(&Ob11Message::Array(ob11_nodes));
+  assert!(matches!(
+    &back_nodes[0],
+    MessageSegment::Forward { data, nodes: Some(list), .. } if data == "nodes" && !list.is_empty()
+  ));
 }
