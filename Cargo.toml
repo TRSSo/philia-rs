@@ -13,48 +13,48 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.4"
+version = "0.0.5"
 edition = "2024"
 license = "LGPL-3.0"
 authors = ["TimeRainStarSky <Time.Rain.Star.Sky@Gmail.com>", "JD1433223 <ngj291457@163.com>"]
 repository = "https://github.com/TRSSo/philia-rs"
 
 [workspace.dependencies]
-async-trait = "0.1"
-axum = "0.8"
-base64 = "0.22"
+async-trait = "0"
+axum = "0"
+base64 = "0"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
 flate2 = "1"
-futures-util = "0.3"
+futures-util = "0"
 http = "1"
-md-5 = "0.10"
+md-5 = "0"
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0", default-features = false, features = ["json", "rustls-tls"] }
 rmp-serde = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml_ng = "0.10"
-sha2 = "0.10"
-sha3 = "0.10"
+serde_yaml_ng = "0"
+sha2 = "0"
+sha3 = "0"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
-tokio-tungstenite = "0.26"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-ulid = { version = "1", features = ["serde"] }
+tokio-tungstenite = "0"
+tracing = "0"
+tracing-subscriber = { version = "0", features = ["env-filter", "fmt"] }
+ulid = { version = "3", features = ["serde"] }
 url = "2"
-zstd = "0.13"
+zstd = "0"
 
-philia-util = { version = "0.0.4", path = "crates/philia-util" }
-philia-connect = { version = "0.0.4", path = "crates/philia-connect" }
-philia-protocol = { version = "0.0.4", path = "crates/philia-protocol" }
-philia-onebot = { version = "0.0.4", path = "crates/philia-onebot" }
-philia-milky = { version = "0.0.4", path = "crates/philia-milky" }
-philia-oicq = { version = "0.0.4", path = "crates/philia-oicq" }
-philia-plugin = { version = "0.0.4", path = "crates/philia-plugin" }
-philia-project = { version = "0.0.4", path = "crates/philia-project" }
+philia-util = { version = "0.0.5", path = "crates/philia-util" }
+philia-connect = { version = "0.0.5", path = "crates/philia-connect" }
+philia-protocol = { version = "0.0.5", path = "crates/philia-protocol" }
+philia-onebot = { version = "0.0.5", path = "crates/philia-onebot" }
+philia-milky = { version = "0.0.5", path = "crates/philia-milky" }
+philia-oicq = { version = "0.0.5", path = "crates/philia-oicq" }
+philia-plugin = { version = "0.0.5", path = "crates/philia-plugin" }
+philia-project = { version = "0.0.5", path = "crates/philia-project" }
 
 [package]
 name = "philia-rs"

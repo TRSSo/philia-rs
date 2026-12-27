@@ -98,5 +98,5 @@ impl ModeMatch {
 }
 
 pub fn new_ulid() -> String {
-  ulid::Ulid::new().to_string()
+  ulid::Ulid::generate().to_string()
 }
