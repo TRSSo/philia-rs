@@ -37,6 +37,17 @@ fn plugin_allowed_for_event(
   policy.is_allowed_in_group(group_id)
 }
 
+fn build_plugin_context(
+  event: PhiliaEvent,
+  plugin_name: String,
+  base: &BaseContext,
+  hooks: Arc<HookRegistry>,
+  policies: &BTreeMap<String, SubPluginPolicy>,
+) -> PluginContext {
+  let policy_cfg = policies.get(&plugin_name).map(|p| &p.config);
+  PluginContext::from_base_with_policy(event, plugin_name, base, hooks, policy_cfg)
+}
+
 pub struct EventDispatcher {
   pub hooks: Arc<HookRegistry>,
   pub command_config: CommandConfig,
@@ -89,11 +100,12 @@ impl EventDispatcher {
   ) -> bool {
     let matched = self.hooks.match_all(&event).await;
     for (_id, plugin_name, handler) in matched {
-      let ctx = PluginContext::from_base(
+      let ctx = build_plugin_context(
         event.clone(),
         plugin_name.clone(),
         base,
         Arc::clone(&self.hooks),
+        policies,
       );
       debug!(plugin = %plugin_name, "[hook] start");
       let fut = handler(ctx);
@@ -228,11 +240,12 @@ fn run_middleware_at(
     let mw = &middlewares[index];
     let plugin_name = mw.plugin_name.clone();
     let handler = Arc::clone(&mw.def.handler);
-    let ctx = PluginContext::from_base(
+    let ctx = build_plugin_context(
       event.clone(),
       plugin_name.clone(),
       &base,
       Arc::clone(&hooks),
+      &policies,
     );
 
     let called = Arc::new(AtomicBool::new(false));
@@ -317,11 +330,12 @@ async fn dispatch_event_inner(
       continue;
     }
 
-    let ctx = PluginContext::from_base(
+    let ctx = build_plugin_context(
       event.clone(),
       entry.plugin_name.clone(),
       base,
       Arc::clone(hooks),
+      policies,
     );
     let handler = Arc::clone(&entry.def.handler);
     let plugin_name = entry.plugin_name.clone();
@@ -405,11 +419,12 @@ async fn dispatch_commands_inner(
       }
     };
 
-    let ctx = PluginContext::from_base(
+    let ctx = build_plugin_context(
       event.clone(),
       entry.plugin_name.clone(),
       base,
       Arc::clone(hooks),
+      policies,
     );
     let handler = Arc::clone(&entry.def.handler);
     let plugin_name = entry.plugin_name.clone();

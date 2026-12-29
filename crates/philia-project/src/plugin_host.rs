@@ -828,15 +828,19 @@ pub struct PluginRunner {{
 impl PluginRunner {{
   pub fn new(config: AppConfig, base_dir: impl Into<std::path::PathBuf>) -> Result<Arc<Self>> {{
     config.verify()?;
-    let mut host = PluginAppHost::new(PluginAppConfig::new(
-      config.id.clone(),
-      config.name.clone(),
-      config.command.clone(),
-    ))?;
+    let base_dir = base_dir.into();
+    let mut host = PluginAppHost::new(
+      PluginAppConfig::new(
+        config.id.clone(),
+        config.name.clone(),
+        config.command.clone(),
+      )
+      .with_data_dir(base_dir.join("data")),
+    )?;
     register_plugins(&mut host.manager)?;
     Ok(Arc::new(Self {{
       config,
-      base_dir: base_dir.into(),
+      base_dir,
       host: Arc::new(host),
       conn: Mutex::new(None),
     }}))

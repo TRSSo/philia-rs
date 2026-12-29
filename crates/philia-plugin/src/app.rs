@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -7,7 +8,7 @@ use philia_util::Result;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::context::{BaseContext, GlobalContext, HookRegistry};
+use crate::context::{BaseContext, GlobalContext, HookRegistry, KvStore};
 use crate::event::EventDispatcher;
 use crate::manager::PluginManager;
 use crate::types::CommandConfig;
@@ -17,6 +18,8 @@ pub struct PluginAppConfig {
   pub id: String,
   pub name: String,
   pub command: CommandConfig,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub data_dir: Option<PathBuf>,
 }
 
 impl PluginAppConfig {
@@ -25,7 +28,13 @@ impl PluginAppConfig {
       id: id.into(),
       name: name.into(),
       command,
+      data_dir: None,
     }
+  }
+
+  pub fn with_data_dir(mut self, data_dir: impl Into<PathBuf>) -> Self {
+    self.data_dir = Some(data_dir.into());
+    self
   }
 
   pub fn verify_config(&self) -> Result<()> {
@@ -44,10 +53,16 @@ pub struct PluginAppHost {
 impl PluginAppHost {
   pub fn new(config: PluginAppConfig) -> Result<Self> {
     config.verify_config()?;
-    let global_ctx = GlobalContext::new();
+    let global_ctx = match config.data_dir {
+      Some(ref dir) => GlobalContext::new().with_data_dir(dir.clone()),
+      None => GlobalContext::new(),
+    };
     let hooks = HookRegistry::new();
     let dispatcher = EventDispatcher::new(hooks, config.command.clone());
     let manager = PluginManager::new(global_ctx.clone());
+    if let Some(ref dir) = config.data_dir {
+      manager.attach_policy_path(dir.join("plugins.yml"))?;
+    }
     Ok(Self {
       config,
       global_ctx,
@@ -55,6 +70,22 @@ impl PluginAppHost {
       dispatcher,
       last_seq: Mutex::new(HashMap::new()),
     })
+  }
+
+  pub fn with_data_dir(config: PluginAppConfig, data_dir: impl Into<PathBuf>) -> Result<Self> {
+    Self::new(config.with_data_dir(data_dir))
+  }
+
+  pub fn data_dir(&self) -> Option<&Path> {
+    if self.global_ctx.data_dir.as_os_str().is_empty() {
+      None
+    } else {
+      Some(self.global_ctx.data_dir.as_path())
+    }
+  }
+
+  pub fn plugin_kv(&self, plugin_name: &str) -> KvStore {
+    self.global_ctx.kv.with_namespace(plugin_name)
   }
 
   pub async fn start(&self) {
@@ -76,7 +107,10 @@ impl PluginAppHost {
     self_info: SelfInfo,
   ) -> BaseContext {
     let client_id = client_id.into();
-    let base = BaseContext::new(client_id.clone(), api, self_info);
+    let mut base = BaseContext::new(client_id.clone(), api, self_info);
+    base.data_dir = self.global_ctx.data_dir.clone();
+    base.plugin_config = self.global_ctx.plugin_config.clone();
+    base.kv = Arc::clone(&self.global_ctx.kv);
     self
       .global_ctx
       .clients
