@@ -22,11 +22,11 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 
+use crate::capability_broker::CapabilityBroker;
 use crate::config::{
   MilkyImplConfig, OneBotv11AppConfig, OneBotv11ImplConfig, OneBotv11ServerType, PhiliaRpcConfig,
   PhiliaRpcPath, PhiliaRpcRole, PhiliaRpcType, ServerPath, parse_host_port_addr,
 };
-use crate::capability_broker::CapabilityBroker;
 use crate::manager::ManagedProject;
 use crate::metrics::DataPlaneMetrics;
 

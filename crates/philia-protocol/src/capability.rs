@@ -1,6 +1,8 @@
-use regex::Regex;
+use std::sync::OnceLock;
+
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::types::{GroupInfo, MessageSegment, UserInfo};
 
@@ -14,6 +16,12 @@ pub const DEFAULT_INTERIM_PATTERNS: &[&str] = &[
   "请稍候",
   "请稍等",
 ];
+
+pub const MAX_INTERIM_PATTERNS: usize = 32;
+pub const MAX_INTERIM_PATTERN_LEN: usize = 256;
+pub const MAX_INTERIM_REGEX_SIZE_BYTES: usize = 128 * 1024;
+pub const MAX_INTERIM_DFA_SIZE_BYTES: usize = 256 * 1024;
+pub const MAX_INTERIM_UTF16_UNITS: usize = 60;
 
 pub const DESTRUCTIVE_CAPTURE_APIS: &[&str] = &[
   "delUser",
@@ -229,6 +237,7 @@ pub struct CapabilityInvokeRes {
   pub result: Option<Value>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub error: Option<CapabilityErrorDetail>,
+  #[serde(default)]
   pub duration_ms: u64,
 }
 
@@ -311,66 +320,171 @@ pub struct SandboxCaptureRes {
   pub elapsed_ms: u64,
 }
 
-pub fn compile_interim_matchers(patterns: Option<&[String]>) -> Vec<Regex> {
-  let mut out = Vec::new();
-  match patterns {
-    Some(list) if !list.is_empty() => {
-      for p in list {
-        if let Ok(re) = Regex::new(&format!("(?i){p}")) {
-          out.push(re);
-        }
-      }
-    }
-    _ => {
-      for p in DEFAULT_INTERIM_PATTERNS {
-        if let Ok(re) = Regex::new(&format!("(?i){p}")) {
-          out.push(re);
-        }
-      }
-    }
+/// Normalize polymorphic `sendMsg` `data` into a canonical `MessageSegment[]` JSON array,
+/// matching TypeScript `normalizeCapturedMessage` semantics (including converting raw string
+/// elements inside mixed arrays into `{"type": "text", "data": ...}`).
+pub fn normalize_captured_segments(raw_data: &Value) -> Value {
+  match raw_data {
+    Value::String(s) => json!([{ "type": "text", "data": s }]),
+    Value::Object(obj) => Value::Array(vec![Value::Object(obj.clone())]),
+    Value::Array(arr) => Value::Array(
+      arr
+        .iter()
+        .map(|item| match item {
+          Value::String(s) => json!({ "type": "text", "data": s }),
+          other => other.clone(),
+        })
+        .collect(),
+    ),
+    _ => Value::Array(Vec::new()),
   }
-  out
 }
 
-pub fn is_interim_reply_value(kind: &str, segments: &Value, matchers: &[Regex]) -> bool {
-  if kind == "sendMultiMsg" {
-    return false;
+fn build_interim_regex(pattern: &str) -> Option<Regex> {
+  if pattern.trim().is_empty() || pattern.len() > MAX_INTERIM_PATTERN_LEN {
+    return None;
   }
-  let Some(arr) = segments.as_array() else {
-    if let Some(s) = segments.as_str() {
-      let trimmed = s.trim();
-      return !trimmed.is_empty()
-        && trimmed.chars().count() <= 60
-        && matchers.iter().any(|re| re.is_match(trimmed));
-    }
-    return false;
-  };
-  let mut text = String::new();
-  for item in arr {
-    if let Some(s) = item.as_str() {
-      text.push_str(s);
+  RegexBuilder::new(pattern)
+    .case_insensitive(true)
+    .size_limit(MAX_INTERIM_REGEX_SIZE_BYTES)
+    .dfa_size_limit(MAX_INTERIM_DFA_SIZE_BYTES)
+    .build()
+    .ok()
+}
+
+fn default_interim_matchers() -> &'static [Regex] {
+  static MATCHERS: OnceLock<Vec<Regex>> = OnceLock::new();
+  MATCHERS
+    .get_or_init(|| {
+      DEFAULT_INTERIM_PATTERNS
+        .iter()
+        .filter_map(|p| build_interim_regex(p))
+        .collect()
+    })
+    .as_slice()
+}
+
+pub fn compile_interim_matchers(patterns: Option<&[String]>) -> Vec<Regex> {
+  match patterns {
+    Some(list) if !list.is_empty() => list
+      .iter()
+      .take(MAX_INTERIM_PATTERNS)
+      .filter_map(|p| build_interim_regex(p))
+      .collect(),
+    _ => default_interim_matchers().to_vec(),
+  }
+}
+
+fn has_non_text_media(arr: &[Value]) -> bool {
+  for seg in arr {
+    if seg.is_string() {
       continue;
     }
-    let Some(obj) = item.as_object() else {
+    let Some(obj) = seg.as_object() else {
+      return true;
+    };
+    let Some(seg_type) = obj.get("type").and_then(Value::as_str) else {
+      return true;
+    };
+    if !matches!(seg_type, "text" | "at" | "mention" | "reply") {
+      return true;
+    }
+  }
+  false
+}
+
+fn append_bounded_utf16(
+  out: &mut String,
+  seen_non_ws: &mut bool,
+  non_leading_utf16: &mut usize,
+  text: &str,
+) -> bool {
+  for ch in text.chars() {
+    if !*seen_non_ws {
+      if ch.is_whitespace() {
+        continue;
+      }
+      *seen_non_ws = true;
+    }
+    *non_leading_utf16 += ch.len_utf16();
+    if *non_leading_utf16 > MAX_INTERIM_UTF16_UNITS && !ch.is_whitespace() {
+      return false;
+    }
+    if out.len() < MAX_INTERIM_UTF16_UNITS * 4 + 64 {
+      out.push(ch);
+    }
+  }
+  true
+}
+
+fn collect_plain_text(
+  arr: &[Value],
+  out: &mut String,
+  seen_non_ws: &mut bool,
+  non_leading_utf16: &mut usize,
+  depth: usize,
+) -> bool {
+  if depth > 4 {
+    return true;
+  }
+  for seg in arr {
+    if let Some(s) = seg.as_str() {
+      if !append_bounded_utf16(out, seen_non_ws, non_leading_utf16, s) {
+        return false;
+      }
+      continue;
+    }
+    let Some(obj) = seg.as_object() else {
       continue;
     };
     let seg_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
-    if !seg_type.is_empty()
-      && seg_type != "text"
-      && seg_type != "at"
-      && seg_type != "mention"
-      && seg_type != "reply"
+    if seg_type == "text" {
+      if let Some(d) = obj.get("data").and_then(Value::as_str)
+        && !append_bounded_utf16(out, seen_non_ws, non_leading_utf16, d)
+      {
+        return false;
+      }
+    } else if let Some(nested) = obj.get("message").and_then(Value::as_array)
+      && !collect_plain_text(nested, out, seen_non_ws, non_leading_utf16, depth + 1)
     {
       return false;
     }
-    if seg_type == "text"
-      && let Some(d) = obj.get("data").and_then(Value::as_str)
-    {
-      text.push_str(d);
-    }
   }
+  true
+}
+
+fn matches_interim_text(text: &str, matchers: &[Regex]) -> bool {
   let trimmed = text.trim();
   !trimmed.is_empty()
-    && trimmed.chars().count() <= 60
+    && trimmed.encode_utf16().count() <= MAX_INTERIM_UTF16_UNITS
     && matchers.iter().any(|re| re.is_match(trimmed))
+}
+
+pub fn is_interim_reply_value(kind: &str, segments: &Value, matchers: &[Regex]) -> bool {
+  if kind == "sendMultiMsg" || matchers.is_empty() {
+    return false;
+  }
+  if let Some(s) = segments.as_str() {
+    return matches_interim_text(s, matchers);
+  }
+  let single;
+  let arr = if let Some(a) = segments.as_array() {
+    a.as_slice()
+  } else if segments.is_object() {
+    single = [segments.clone()];
+    &single
+  } else {
+    return false;
+  };
+
+  if has_non_text_media(arr) {
+    return false;
+  }
+  let mut text = String::new();
+  let mut seen_non_ws = false;
+  let mut non_leading_utf16 = 0usize;
+  if !collect_plain_text(arr, &mut text, &mut seen_non_ws, &mut non_leading_utf16, 0) {
+    return false;
+  }
+  matches_interim_text(&text, matchers)
 }

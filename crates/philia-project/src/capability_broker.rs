@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -8,14 +8,17 @@ use philia_protocol::{
   CapabilityInvokeRes, CapabilityListItem, CapabilityListReq, CapabilityListRes,
   CapabilityRegisterReq, CapabilityRegisterRes, CapabilityRejectedItem, CapabilityRole,
   CapabilityUnregisterReq, CapabilityUnregisterRes, CapturedReplyItem, EventRouter,
-  InvocationContext, PhiliaEvent, SandboxCaptureReq, SandboxCaptureRes, compile_interim_matchers,
-  is_destructive_capture_api, is_interim_reply_value,
+  GroupMemberInfo, InvocationContext, MessageSegment, PhiliaEvent, SandboxCaptureReq,
+  SandboxCaptureRes, compile_interim_matchers, is_destructive_capture_api, is_interim_reply_value,
+  normalize_captured_segments,
 };
 use philia_util::{PhiliaError, Result, new_ulid};
 use regex::Regex;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+
+const MAX_CAPS_PER_SESSION: usize = 256;
 
 fn now_ms() -> u64 {
   SystemTime::now()
@@ -43,6 +46,16 @@ fn is_valid_capture_id(id: &str) -> bool {
     })
 }
 
+fn synthesize_message_summary(segments: &[MessageSegment]) -> String {
+  let mut summary = String::new();
+  for seg in segments {
+    if let MessageSegment::Text { data, .. } = seg {
+      summary.push_str(data);
+    }
+  }
+  summary
+}
+
 #[derive(Clone)]
 struct RegisteredEntry {
   descriptor: CapabilityDescriptor,
@@ -65,10 +78,12 @@ struct CaptureSessionInner {
   idle_settle_ms: u64,
   tombstone_ms: u64,
   settled: bool,
+  settle_gen: u64,
   tombstone_until_ms: u64,
   initial_timer: Option<JoinHandle<()>>,
   settle_timer: Option<JoinHandle<()>>,
   max_timer: Option<JoinHandle<()>>,
+  tombstone_timer: Option<JoinHandle<()>>,
   done_tx: Option<oneshot::Sender<SandboxCaptureRes>>,
 }
 
@@ -98,7 +113,7 @@ impl CapabilityBroker {
 
   fn prune_disconnected(&self) {
     let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-    reg.retain(|_, v| v.endpoint.is_open());
+    reg.retain(|_, v| v.endpoint.is_open() && v.endpoint.supports_reverse_rpc());
   }
 
   fn capture_key(session_id: &str, scene: &str, target_id: &str) -> String {
@@ -106,7 +121,7 @@ impl CapabilityBroker {
   }
 
   fn finish_session(&self, key: &str, session: &Arc<Mutex<CaptureSessionInner>>, status: &str) {
-    let (res, tombstone_ms) = {
+    let tombstone_ms = {
       let mut st = session.lock().unwrap_or_else(|e| e.into_inner());
       if st.settled {
         return;
@@ -133,25 +148,27 @@ impl CapabilityBroker {
         elapsed_ms: now.saturating_sub(st.started_at_ms),
       };
       if let Some(tx) = st.done_tx.take() {
-        let _ = tx.send(res.clone());
+        let _ = tx.send(res);
       }
-      (res, st.tombstone_ms)
+      if st.tombstone_ms > 0 {
+        let captures = Arc::clone(&self.captures);
+        let key_owned = key.to_string();
+        let session_clone = Arc::clone(session);
+        let dur = st.tombstone_ms;
+        st.tombstone_timer = Some(tokio::spawn(async move {
+          tokio::time::sleep(Duration::from_millis(dur)).await;
+          let mut map = captures.lock().unwrap_or_else(|e| e.into_inner());
+          if let Some(curr) = map.get(&key_owned)
+            && Arc::ptr_eq(curr, &session_clone)
+          {
+            map.remove(&key_owned);
+          }
+        }));
+      }
+      st.tombstone_ms
     };
-    let _ = res;
-    if tombstone_ms > 0 {
-      let captures = Arc::clone(&self.captures);
-      let key_owned = key.to_string();
-      let session_clone = Arc::clone(session);
-      tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(tombstone_ms)).await;
-        let mut map = captures.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(curr) = map.get(&key_owned)
-          && Arc::ptr_eq(curr, &session_clone)
-        {
-          map.remove(&key_owned);
-        }
-      });
-    } else {
+
+    if tombstone_ms == 0 {
       let mut map = self.captures.lock().unwrap_or_else(|e| e.into_inner());
       if let Some(curr) = map.get(key)
         && Arc::ptr_eq(curr, session)
@@ -222,18 +239,12 @@ impl CapabilityBroker {
         });
         let raw_data = params.get("data").cloned().unwrap_or(Value::Array(vec![]));
         let normalized_segments = if method == "sendMsg" {
-          match raw_data {
-            Value::String(s) => json!([{ "type": "text", "data": s }]),
-            Value::Object(obj) => Value::Array(vec![Value::Object(obj)]),
-            Value::Array(arr) => Value::Array(arr),
-            _ => Value::Array(vec![]),
-          }
+          normalize_captured_segments(&raw_data)
         } else {
           raw_data
         };
 
         let mut finish_now = false;
-        let mut schedule_settle: Option<u64> = None;
         {
           let mut st = sess.lock().unwrap_or_else(|e| e.into_inner());
           if st.settled {
@@ -279,25 +290,28 @@ impl CapabilityBroker {
             if non_interim >= st.max_items {
               finish_now = true;
             } else {
-              schedule_settle = Some(st.idle_settle_ms);
+              st.settle_gen = st.settle_gen.wrapping_add(1);
+              let expected_gen = st.settle_gen;
+              let idle_ms = st.idle_settle_ms;
+              let broker = self.clone();
+              let key_c = key.clone();
+              let sess_c = Arc::clone(&sess);
+              st.settle_timer = Some(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(idle_ms)).await;
+                let still_current = {
+                  let guard = sess_c.lock().unwrap_or_else(|e| e.into_inner());
+                  !guard.settled && guard.settle_gen == expected_gen
+                };
+                if still_current {
+                  broker.finish_session(&key_c, &sess_c, "completed");
+                }
+              }));
             }
           }
         }
 
         if finish_now {
           self.finish_session(&key, &sess, "completed");
-        } else if let Some(idle_ms) = schedule_settle {
-          let broker = self.clone();
-          let key_c = key.clone();
-          let sess_c = Arc::clone(&sess);
-          let handle = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(idle_ms)).await;
-            broker.finish_session(&key_c, &sess_c, "completed");
-          });
-          sess
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .settle_timer = Some(handle);
         }
 
         return Ok(Some(if method == "sendMultiMsg" {
@@ -336,7 +350,7 @@ impl CapabilityBroker {
       async move {
         let req: CapabilityRegisterReq = serde_json::from_value(params)
           .map_err(|e| PhiliaError::new("TypeError", format!("invalid register payload: {e}")))?;
-        let res = broker.register_capabilities(req, endpoint);
+        let res = broker.register_capabilities(req, endpoint)?;
         serde_json::to_value(res).map_err(|e| PhiliaError::msg(e.to_string()))
       }
     });
@@ -400,7 +414,13 @@ impl CapabilityBroker {
     &self,
     req: CapabilityRegisterReq,
     endpoint: Arc<dyn RpcEndpoint>,
-  ) -> CapabilityRegisterRes {
+  ) -> Result<CapabilityRegisterRes> {
+    if !endpoint.is_open() || !endpoint.supports_reverse_rpc() {
+      return Err(PhiliaError::new(
+        "PermissionDeniedError",
+        "capability.register requires an open bidirectional RPC session",
+      ));
+    }
     self.prune_disconnected();
     let session_id = endpoint.id().to_string();
     let owner_app = Self::caller_app_name(&endpoint);
@@ -409,6 +429,12 @@ impl CapabilityBroker {
       reg.retain(|_, v| v.session_id != session_id);
     }
 
+    let mut owned_count = reg
+      .values()
+      .filter(|v| v.session_id == session_id && v.endpoint.is_open())
+      .count();
+
+    let mut seen_in_batch: HashSet<String> = HashSet::new();
     let mut registered = Vec::new();
     let mut rejected = Vec::new();
 
@@ -425,6 +451,16 @@ impl CapabilityBroker {
         });
         continue;
       }
+      if !seen_in_batch.insert(id.clone()) {
+        rejected.push(CapabilityRejectedItem {
+          id,
+          reason: "duplicate_capability_id_in_batch".to_string(),
+        });
+        continue;
+      }
+      let already_owned_by_self = reg
+        .get(&id)
+        .is_some_and(|existing| existing.session_id == session_id);
       if let Some(existing) = reg.get(&id)
         && existing.session_id != session_id
         && existing.endpoint.is_open()
@@ -432,6 +468,13 @@ impl CapabilityBroker {
         rejected.push(CapabilityRejectedItem {
           id,
           reason: "capability_id_owned_by_another_session".to_string(),
+        });
+        continue;
+      }
+      if !already_owned_by_self && owned_count >= MAX_CAPS_PER_SESSION {
+        rejected.push(CapabilityRejectedItem {
+          id,
+          reason: "session_capability_limit_exceeded".to_string(),
         });
         continue;
       }
@@ -461,6 +504,9 @@ impl CapabilityBroker {
         timeout_ms: Some(raw.timeout_ms.unwrap_or(15_000).clamp(1_000, 120_000)),
         tags: raw.tags,
       };
+      if !already_owned_by_self {
+        owned_count += 1;
+      }
       reg.insert(
         id.clone(),
         RegisteredEntry {
@@ -472,10 +518,10 @@ impl CapabilityBroker {
       registered.push(id);
     }
 
-    CapabilityRegisterRes {
+    Ok(CapabilityRegisterRes {
       registered,
       rejected,
-    }
+    })
   }
 
   fn unregister_capabilities(
@@ -483,6 +529,11 @@ impl CapabilityBroker {
     req: CapabilityUnregisterReq,
     endpoint: &Arc<dyn RpcEndpoint>,
   ) -> CapabilityUnregisterRes {
+    if !endpoint.supports_reverse_rpc() {
+      return CapabilityUnregisterRes {
+        removed: Vec::new(),
+      };
+    }
     let session_id = endpoint.id();
     let remove_all = req.ids.is_empty();
     let mut removed = Vec::new();
@@ -521,8 +572,7 @@ impl CapabilityBroker {
         let has_tag = d
           .tags
           .as_ref()
-          .map(|dt| tags.iter().any(|t| dt.contains(t)))
-          .unwrap_or(false);
+          .is_some_and(|dt| tags.iter().any(|t| dt.contains(t)));
         if !has_tag {
           continue;
         }
@@ -548,7 +598,8 @@ impl CapabilityBroker {
       let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
       reg.get(&id).cloned()
     };
-    let Some(entry) = entry.filter(|e| e.endpoint.is_open()) else {
+    let Some(entry) = entry.filter(|e| e.endpoint.is_open() && e.endpoint.supports_reverse_rpc())
+    else {
       return CapabilityInvokeRes {
         ok: false,
         result: None,
@@ -584,6 +635,26 @@ impl CapabilityBroker {
       .timeout_ms
       .unwrap_or(15_000)
       .clamp(1_000, 120_000);
+    let (deadline_ms, effective_timeout_ms) = if req.context.deadline_ms > 0 {
+      if req.context.deadline_ms <= started {
+        return CapabilityInvokeRes {
+          ok: false,
+          result: None,
+          error: Some(CapabilityErrorDetail {
+            code: "TIMEOUT".to_string(),
+            message: format!("capability {id} deadline already expired before dispatch"),
+            retryable: Some(false),
+          }),
+          duration_ms: 0,
+        };
+      }
+      let remaining = req.context.deadline_ms.saturating_sub(started);
+      let eff = timeout_ms.min(remaining);
+      (started.saturating_add(eff), eff)
+    } else {
+      (started.saturating_add(timeout_ms), timeout_ms)
+    };
+
     let sanitized = CapabilityInvokeReq {
       id: id.clone(),
       args: if req.args.is_object() {
@@ -611,17 +682,13 @@ impl CapabilityBroker {
         user_id: req.context.user_id,
         group_id: req.context.group_id,
         user_role: Some(caller_role),
-        deadline_ms: if req.context.deadline_ms > 0 {
-          req.context.deadline_ms.min(started.saturating_add(timeout_ms))
-        } else {
-          started.saturating_add(timeout_ms)
-        },
+        deadline_ms,
       },
     };
 
     let payload = serde_json::to_value(&sanitized).unwrap_or_else(|_| json!({}));
     match tokio::time::timeout(
-      Duration::from_millis(timeout_ms),
+      Duration::from_millis(effective_timeout_ms),
       entry.endpoint.request_raw("capability.invoke", payload),
     )
     .await
@@ -631,7 +698,7 @@ impl CapabilityBroker {
         result: None,
         error: Some(CapabilityErrorDetail {
           code: "TIMEOUT".to_string(),
-          message: format!("capability {id} timed out after {timeout_ms}ms"),
+          message: format!("capability {id} timed out after {effective_timeout_ms}ms"),
           retryable: Some(true),
         }),
         duration_ms: now_ms().saturating_sub(started),
@@ -647,17 +714,62 @@ impl CapabilityBroker {
         duration_ms: now_ms().saturating_sub(started),
       },
       Ok(Ok(val)) => {
-        if val.get("ok").and_then(Value::as_bool).is_some()
-          && let Ok(mut parsed) = serde_json::from_value::<CapabilityInvokeRes>(val.clone())
-        {
-          parsed.duration_ms = now_ms().saturating_sub(started);
-          return parsed;
-        }
-        CapabilityInvokeRes {
-          ok: true,
-          result: Some(val),
-          error: None,
-          duration_ms: now_ms().saturating_sub(started),
+        let duration_ms = now_ms().saturating_sub(started);
+        match val.get("ok").and_then(Value::as_bool) {
+          Some(true) => {
+            if let Ok(mut parsed) = serde_json::from_value::<CapabilityInvokeRes>(val.clone()) {
+              parsed.ok = true;
+              parsed.duration_ms = duration_ms;
+              return parsed;
+            }
+            CapabilityInvokeRes {
+              ok: true,
+              result: Some(val.get("result").cloned().unwrap_or(val)),
+              error: None,
+              duration_ms,
+            }
+          }
+          Some(false) => {
+            if let Ok(mut parsed) = serde_json::from_value::<CapabilityInvokeRes>(val.clone()) {
+              parsed.ok = false;
+              parsed.duration_ms = duration_ms;
+              if parsed.error.is_none() {
+                parsed.error = Some(CapabilityErrorDetail {
+                  code: "EXECUTION_ERROR".to_string(),
+                  message: "capability returned ok=false without error details".to_string(),
+                  retryable: Some(false),
+                });
+              }
+              return parsed;
+            }
+            let error = val
+              .get("error")
+              .and_then(|e| serde_json::from_value::<CapabilityErrorDetail>(e.clone()).ok())
+              .unwrap_or_else(|| {
+                let message = val
+                  .get("error")
+                  .and_then(Value::as_str)
+                  .map(str::to_owned)
+                  .unwrap_or_else(|| val.to_string());
+                CapabilityErrorDetail {
+                  code: "EXECUTION_ERROR".to_string(),
+                  message,
+                  retryable: Some(false),
+                }
+              });
+            CapabilityInvokeRes {
+              ok: false,
+              result: None,
+              error: Some(error),
+              duration_ms,
+            }
+          }
+          None => CapabilityInvokeRes {
+            ok: true,
+            result: Some(val),
+            error: None,
+            duration_ms,
+          },
         }
       }
     }
@@ -668,24 +780,47 @@ impl CapabilityBroker {
     req: &SandboxCaptureReq,
     caller_id: &str,
   ) -> Option<Arc<dyn RpcEndpoint>> {
-    let active = self.router.active_endpoints();
-    if let Some(ref sid) = req.target_session_id
-      && let Some(ep) = active.iter().find(|e| e.id() == sid && e.id() != caller_id)
+    let candidates: Vec<Arc<dyn RpcEndpoint>> = self
+      .router
+      .active_endpoints()
+      .into_iter()
+      .filter(|ep| ep.id() != caller_id && ep.is_open() && ep.supports_reverse_rpc())
+      .collect();
+
+    if let Some(raw_sid) = req.target_session_id.as_deref().map(str::trim)
+      && !raw_sid.is_empty()
     {
-      return Some(Arc::clone(ep));
+      if let Some(ep) = candidates.iter().find(|e| e.id() == raw_sid) {
+        return Some(Arc::clone(ep));
+      }
+      let remote_matches: Vec<&Arc<dyn RpcEndpoint>> = candidates
+        .iter()
+        .filter(|e| e.remote_id().as_deref() == Some(raw_sid))
+        .collect();
+      if remote_matches.len() == 1 {
+        return Some(Arc::clone(remote_matches[0]));
+      }
     }
+
     if let Some(ref target_name) = req.target_app_name {
-      let needle = target_name.trim().to_ascii_lowercase();
-      for ep in &active {
-        if ep.id() == caller_id {
-          continue;
-        }
-        let rname = ep.remote_name().unwrap_or_default().to_ascii_lowercase();
-        let rid = ep.remote_id().unwrap_or_default().to_ascii_lowercase();
-        let eid = ep.id().to_ascii_lowercase();
-        if rname == needle || rid == needle || eid == needle || rname.starts_with(&needle) {
+      let needle = target_name.trim().to_lowercase();
+      if needle.is_empty() {
+        return None;
+      }
+      let mut prefix_match: Option<Arc<dyn RpcEndpoint>> = None;
+      for ep in &candidates {
+        let rname = ep.remote_name().unwrap_or_default().to_lowercase();
+        let rid = ep.remote_id().unwrap_or_default().to_lowercase();
+        let eid = ep.id().to_lowercase();
+        if rname == needle || rid == needle || eid == needle {
           return Some(Arc::clone(ep));
         }
+        if prefix_match.is_none() && rname.starts_with(&needle) {
+          prefix_match = Some(Arc::clone(ep));
+        }
+      }
+      if prefix_match.is_some() {
+        return prefix_match;
       }
     }
     None
@@ -747,42 +882,22 @@ impl CapabilityBroker {
       };
     }
 
-    let key = Self::capture_key(target_ep.id(), &scene, &target_id);
-    {
-      let map = self.captures.lock().unwrap_or_else(|e| e.into_inner());
-      if let Some(existing) = map.get(&key) {
-        let st = existing.lock().unwrap_or_else(|e| e.into_inner());
-        if !st.settled {
-          return SandboxCaptureRes {
-            capture_id,
-            status: "cancelled".to_string(),
-            replies: Vec::new(),
-            interim_suppressed: 0,
-            blocked_apis: vec![BlockedApiItem {
-              method: "sandbox.capture".to_string(),
-              reason: "concurrent_capture_busy_for_target".to_string(),
-              ts_ms: now_ms(),
-            }],
-            tombstone_until_ms: st.tombstone_until_ms,
-            elapsed_ms: now_ms().saturating_sub(started),
-          };
-        }
-      }
-    }
-
     let timing = req.timing.unwrap_or_default();
     let filter = req.filter.unwrap_or_default();
-    let initial_wait_ms = timing.initial_wait_ms.unwrap_or(8_000).clamp(100, 30_000);
-    let idle_settle_ms = timing.idle_settle_ms.unwrap_or(2_500).clamp(50, 10_000);
     let max_total_ms = timing.max_total_ms.unwrap_or(45_000).clamp(200, 120_000);
+    let initial_wait_ms = timing
+      .initial_wait_ms
+      .unwrap_or(8_000)
+      .clamp(100, 30_000)
+      .min(max_total_ms);
+    let idle_settle_ms = timing.idle_settle_ms.unwrap_or(2_500).clamp(50, 10_000);
     let tombstone_ms = timing.tombstone_ms.unwrap_or(15_000).clamp(0, 60_000);
     let max_items = filter.max_items.unwrap_or(16).clamp(1, 64);
     let allow_forward = filter.allow_forward.unwrap_or(true);
     let matchers = compile_interim_matchers(filter.interim_patterns.as_deref());
 
-    let event_role = CapabilityRole::from_str_lossy(
-      req.event.user.extra.get("role").and_then(Value::as_str),
-    );
+    let event_role =
+      CapabilityRole::from_str_lossy(req.event.user.extra.get("role").and_then(Value::as_str));
     let clamped_role = req
       .context
       .user_role
@@ -798,7 +913,24 @@ impl CapabilityBroker {
       clamped_user
         .extra
         .insert("role".to_string(), Value::String(role_str.to_string()));
+      let has_string_card = clamped_user.extra.get("card").is_some_and(Value::is_string);
+      if !has_string_card {
+        clamped_user
+          .extra
+          .insert("card".to_string(), Value::String(String::new()));
+      }
     }
+    let member = if scene == "group" {
+      GroupMemberInfo::from_user_info(&clamped_user)
+    } else {
+      None
+    };
+    let summary = Some(
+      req
+        .event
+        .summary
+        .unwrap_or_else(|| synthesize_message_summary(&req.event.message)),
+    );
 
     let synthetic_event = PhiliaEvent {
       id: capture_id.clone(),
@@ -806,14 +938,14 @@ impl CapabilityBroker {
       scene: scene.clone(),
       time: (now_ms() / 1000) as i64,
       user: clamped_user,
-      member: None,
+      member,
       group: if scene == "group" {
         req.event.group.clone()
       } else {
         None
       },
       message: Some(req.event.message),
-      summary: req.event.summary,
+      summary,
       is_self: None,
       is_self_target: None,
       message_id: None,
@@ -829,6 +961,7 @@ impl CapabilityBroker {
       seq: None,
     };
 
+    let key = Self::capture_key(target_ep.id(), &scene, &target_id);
     let (done_tx, done_rx) = oneshot::channel();
     let sess = Arc::new(Mutex::new(CaptureSessionInner {
       capture_id: capture_id.clone(),
@@ -845,19 +978,39 @@ impl CapabilityBroker {
       idle_settle_ms,
       tombstone_ms,
       settled: false,
+      settle_gen: 0,
       tombstone_until_ms: 0,
       initial_timer: None,
       settle_timer: None,
       max_timer: None,
+      tombstone_timer: None,
       done_tx: Some(done_tx),
     }));
 
     {
       let mut map = self.captures.lock().unwrap_or_else(|e| e.into_inner());
-      map.insert(key.clone(), Arc::clone(&sess));
-    }
+      if let Some(existing) = map.get(&key) {
+        let mut ex_st = existing.lock().unwrap_or_else(|e| e.into_inner());
+        if !ex_st.settled {
+          return SandboxCaptureRes {
+            capture_id,
+            status: "cancelled".to_string(),
+            replies: Vec::new(),
+            interim_suppressed: 0,
+            blocked_apis: vec![BlockedApiItem {
+              method: "sandbox.capture".to_string(),
+              reason: "concurrent_capture_busy_for_target".to_string(),
+              ts_ms: now_ms(),
+            }],
+            tombstone_until_ms: ex_st.tombstone_until_ms,
+            elapsed_ms: now_ms().saturating_sub(started),
+          };
+        }
+        if let Some(t) = ex_st.tombstone_timer.take() {
+          t.abort();
+        }
+      }
 
-    {
       let b1 = self.clone();
       let k1 = key.clone();
       let s1 = Arc::clone(&sess);
@@ -880,12 +1033,18 @@ impl CapabilityBroker {
         b2.finish_session(&k2, &s2, if has_real { "completed" } else { "timed_out" });
       });
 
-      let mut st = sess.lock().unwrap_or_else(|e| e.into_inner());
-      st.initial_timer = Some(init_h);
-      st.max_timer = Some(max_h);
+      {
+        let mut st = sess.lock().unwrap_or_else(|e| e.into_inner());
+        st.initial_timer = Some(init_h);
+        st.max_timer = Some(max_h);
+      }
+
+      map.insert(key.clone(), Arc::clone(&sess));
     }
 
-    let delivered = self.router.dispatch_synthetic(target_ep.id(), &synthetic_event);
+    let delivered = self
+      .router
+      .dispatch_synthetic(target_ep.id(), &synthetic_event);
     if delivered == 0 {
       sess.lock().unwrap_or_else(|e| e.into_inner()).tombstone_ms = 0;
       self.finish_session(&key, &sess, "no_target");

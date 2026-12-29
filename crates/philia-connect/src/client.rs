@@ -58,11 +58,7 @@ impl RpcSession {
     tx: mpsc::UnboundedSender<Vec<u8>>,
   ) -> Arc<Self> {
     let idle = timeout.idle;
-    let session_id = remote_meta
-      .as_ref()
-      .map(|m| m.id.clone())
-      .filter(|s| !s.is_empty())
-      .unwrap_or_else(|| local_meta.id.clone());
+    let session_id = format!("sess_{}", new_ulid());
     Arc::new(Self {
       session_id,
       local_meta,
@@ -480,12 +476,16 @@ impl RpcEndpoint for RpcSession {
     self.open.load(Ordering::SeqCst)
   }
 
+  fn supports_reverse_rpc(&self) -> bool {
+    true
+  }
+
   fn remote_name(&self) -> Option<String> {
-    self.remote_meta().map(|m| m.name)
+    self.remote_meta().map(|m| m.name).filter(|s| !s.is_empty())
   }
 
   fn remote_id(&self) -> Option<String> {
-    self.remote_meta().map(|m| m.id)
+    self.remote_meta().map(|m| m.id).filter(|s| !s.is_empty())
   }
 
   async fn request_raw(&self, method: &str, params: Value) -> Result<Value> {
@@ -514,6 +514,10 @@ impl RpcEndpoint for SessionEndpoint {
 
   fn is_open(&self) -> bool {
     self.0.is_open()
+  }
+
+  fn supports_reverse_rpc(&self) -> bool {
+    self.0.supports_reverse_rpc()
   }
 
   fn remote_name(&self) -> Option<String> {

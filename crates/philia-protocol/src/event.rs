@@ -1,6 +1,6 @@
 use crate::types::{EventSubscription, PhiliaEvent};
 use philia_connect::RpcEndpoint;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use tracing::error;
 
@@ -19,6 +19,18 @@ struct ReplayState {
   buffer: VecDeque<PhiliaEvent>,
 }
 
+/// Routes incoming [`PhiliaEvent`] values to subscribed [`RpcEndpoint`] listeners.
+///
+/// Mirrors the behavior of TypeScript `EventHandle`:
+/// - Never mutates caller-supplied subscriptions.
+/// - Deduplicates identical `(endpoint_id, subscription)` entries.
+/// - Returns all currently registered subscriptions for the calling endpoint from
+///   [`Self::receive`] and [`Self::unreceive`] (with an empty `subs` slice acting as a pure query).
+/// - Dispatches across both wildcard (`{type}.`) and scene-specific (`{type}.{scene}`) buckets.
+/// - Evaluates `uid` and `gid` [`philia_util::ModeMatch`] filters.
+/// - Prunes disconnected endpoints (`!endpoint.is_open()`) without skipping live listeners.
+/// - Isolates per-subscriber errors so one failure never blocks siblings.
+/// - Assigns monotonic sequence numbers and keeps a bounded 256-entry ring buffer for replay.
 #[derive(Clone, Default)]
 pub struct EventRouter {
   handles: Arc<Mutex<BTreeMap<String, Vec<SubscriptionEntry>>>>,
@@ -89,20 +101,21 @@ impl EventRouter {
     Self::collect_for_endpoint(&map, endpoint_id)
   }
 
-  /// Return deduplicated active subscribed endpoints without mutating replay state.
+  /// Return deduplicated active subscribed endpoints supporting reverse RPC, lazily pruning closed ones.
   pub fn active_endpoints(&self) -> Vec<Arc<dyn RpcEndpoint>> {
-    let map = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-    let mut uniq: HashMap<String, Arc<dyn RpcEndpoint>> = HashMap::new();
-    for entries in map.values() {
-      for entry in entries {
-        if entry.endpoint.is_open() {
-          uniq
-            .entry(entry.endpoint.id().to_string())
-            .or_insert_with(|| Arc::clone(&entry.endpoint));
+    let mut map = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    map.retain(|_, entries| {
+      entries.retain(|entry| entry.endpoint.is_open());
+      for entry in entries.iter() {
+        if entry.endpoint.supports_reverse_rpc() && seen.insert(entry.endpoint.id().to_string()) {
+          out.push(Arc::clone(&entry.endpoint));
         }
       }
-    }
-    uniq.into_values().collect()
+      !entries.is_empty()
+    });
+    out
   }
 
   pub fn latest_seq(&self) -> u64 {
@@ -142,6 +155,9 @@ impl EventRouter {
     subs: Vec<EventSubscription>,
     endpoint: Arc<dyn RpcEndpoint>,
   ) -> Vec<EventSubscription> {
+    if !endpoint.supports_reverse_rpc() {
+      return Vec::new();
+    }
     let mut map = self.handles.lock().unwrap_or_else(|e| e.into_inner());
     let endpoint_id = endpoint.id();
     for sub in subs {
@@ -161,6 +177,8 @@ impl EventRouter {
     Self::collect_for_endpoint(&map, endpoint_id)
   }
 
+  /// Register subscriptions and return both the active subscriptions and any buffered
+  /// events with `seq > resume_from_seq` matching those subscriptions.
   pub fn receive_with_resume(
     &self,
     subs: Vec<EventSubscription>,
@@ -175,6 +193,7 @@ impl EventRouter {
     (list, missed)
   }
 
+  /// Replay missed events (`seq > resume_from_seq`) matching `subs` to `endpoint`.
   pub async fn replay_missed(
     &self,
     since_seq: u64,
@@ -238,23 +257,28 @@ impl EventRouter {
     };
 
     let targets: Vec<(Arc<dyn RpcEndpoint>, String)> = {
-      let map = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+      let mut map = self.handles.lock().unwrap_or_else(|e| e.into_inner());
       let mut out = Vec::new();
       for key in &keys {
-        let Some(entries) = map.get(key) else {
-          continue;
-        };
-        for entry in entries {
-          if !entry.endpoint.is_open() || entry.endpoint.id() != target_endpoint_id {
-            continue;
+        let mut remove_bucket = false;
+        if let Some(entries) = map.get_mut(key) {
+          entries.retain(|entry| entry.endpoint.is_open());
+          for entry in entries.iter() {
+            if !entry.endpoint.supports_reverse_rpc() || entry.endpoint.id() != target_endpoint_id {
+              continue;
+            }
+            if !Self::matches_subscription(&entry.subscription, &synthetic) {
+              continue;
+            }
+            out.push((
+              Arc::clone(&entry.endpoint),
+              entry.subscription.handle.clone(),
+            ));
           }
-          if !Self::matches_subscription(&entry.subscription, &synthetic) {
-            continue;
-          }
-          out.push((
-            Arc::clone(&entry.endpoint),
-            entry.subscription.handle.clone(),
-          ));
+          remove_bucket = entries.is_empty();
+        }
+        if remove_bucket {
+          map.remove(key);
         }
       }
       out
