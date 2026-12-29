@@ -28,5 +28,14 @@ pub use websocket::{WsClient, WsServer};
 pub trait RpcEndpoint: Send + Sync {
   fn id(&self) -> &str;
   fn is_open(&self) -> bool;
+  fn supports_reverse_rpc(&self) -> bool {
+    true
+  }
+  fn remote_name(&self) -> Option<String> {
+    None
+  }
+  fn remote_id(&self) -> Option<String> {
+    None
+  }
   async fn request_raw(&self, method: &str, params: Value) -> Result<Value>;
 }

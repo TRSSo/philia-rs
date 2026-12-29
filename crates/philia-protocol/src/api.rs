@@ -1,3 +1,8 @@
+use crate::capability::{
+  CapabilityInvokeReq, CapabilityInvokeRes, CapabilityListReq, CapabilityListRes,
+  CapabilityRegisterReq, CapabilityRegisterRes, CapabilityUnregisterReq, CapabilityUnregisterRes,
+  SandboxCaptureReq, SandboxCaptureRes,
+};
 use crate::types::{
   EventSubscription, FileSegment, ForwardNode, GroupInfo, GroupMemberInfo, MessageSegment,
   PhiliaApi, PhiliaEvent, SelfInfo, SendMsgResponse, UserInfo, VersionInfo, parse_message_segments,
@@ -68,6 +73,48 @@ impl<E: RpcEndpoint> RpcApiClient<E> {
     self
       .call_typed("unreceiveEvent", json!({ "event": event }))
       .await
+  }
+
+  pub async fn capability_register(
+    &self,
+    req: &CapabilityRegisterReq,
+  ) -> Result<CapabilityRegisterRes> {
+    let payload = serde_json::to_value(req)
+      .map_err(|e| PhiliaError::msg(format!("failed to serialize capability.register: {e}")))?;
+    self.call_typed("capability.register", payload).await
+  }
+
+  pub async fn capability_unregister(
+    &self,
+    req: &CapabilityUnregisterReq,
+  ) -> Result<CapabilityUnregisterRes> {
+    let payload = serde_json::to_value(req)
+      .map_err(|e| PhiliaError::msg(format!("failed to serialize capability.unregister: {e}")))?;
+    self.call_typed("capability.unregister", payload).await
+  }
+
+  pub async fn capability_list(
+    &self,
+    req: Option<&CapabilityListReq>,
+  ) -> Result<CapabilityListRes> {
+    let payload = match req {
+      Some(r) => serde_json::to_value(r)
+        .map_err(|e| PhiliaError::msg(format!("failed to serialize capability.list: {e}")))?,
+      None => Value::Null,
+    };
+    self.call_typed("capability.list", payload).await
+  }
+
+  pub async fn capability_invoke(&self, req: &CapabilityInvokeReq) -> Result<CapabilityInvokeRes> {
+    let payload = serde_json::to_value(req)
+      .map_err(|e| PhiliaError::msg(format!("failed to serialize capability.invoke: {e}")))?;
+    self.call_typed("capability.invoke", payload).await
+  }
+
+  pub async fn sandbox_capture(&self, req: &SandboxCaptureReq) -> Result<SandboxCaptureRes> {
+    let payload = serde_json::to_value(req)
+      .map_err(|e| PhiliaError::msg(format!("failed to serialize sandbox.capture: {e}")))?;
+    self.call_typed("sandbox.capture", payload).await
   }
 }
 

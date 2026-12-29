@@ -9,6 +9,7 @@ repository.workspace = true
 readme = "README.md"
 
 [dependencies]
+regex.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 philia-connect.workspace = true

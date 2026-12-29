@@ -397,6 +397,14 @@ impl RpcEndpoint for WsClient {
     self.session().map(|s| s.is_open()).unwrap_or(false)
   }
 
+  fn remote_name(&self) -> Option<String> {
+    self.remote_meta().map(|m| m.name).filter(|s| !s.is_empty())
+  }
+
+  fn remote_id(&self) -> Option<String> {
+    self.remote_meta().map(|m| m.id).filter(|s| !s.is_empty())
+  }
+
   async fn request_raw(&self, method: &str, params: Value) -> Result<Value> {
     let session = self
       .session()

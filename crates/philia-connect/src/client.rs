@@ -34,6 +34,7 @@ struct SessionState {
 
 /// Shared bidirectional RPC session engine used by Socket and WebSocket transports.
 pub struct RpcSession {
+  session_id: String,
   local_meta: MetaInfo,
   remote_meta: Mutex<Option<MetaInfo>>,
   encoder: Mutex<Encoder>,
@@ -57,7 +58,9 @@ impl RpcSession {
     tx: mpsc::UnboundedSender<Vec<u8>>,
   ) -> Arc<Self> {
     let idle = timeout.idle;
+    let session_id = format!("sess_{}", new_ulid());
     Arc::new(Self {
+      session_id,
       local_meta,
       remote_meta: Mutex::new(remote_meta),
       encoder: Mutex::new(encoder),
@@ -466,16 +469,26 @@ impl RpcSession {
 #[async_trait]
 impl RpcEndpoint for RpcSession {
   fn id(&self) -> &str {
-    &self.local_meta.id
+    &self.session_id
   }
 
   fn is_open(&self) -> bool {
     self.open.load(Ordering::SeqCst)
   }
 
+  fn supports_reverse_rpc(&self) -> bool {
+    true
+  }
+
+  fn remote_name(&self) -> Option<String> {
+    self.remote_meta().map(|m| m.name).filter(|s| !s.is_empty())
+  }
+
+  fn remote_id(&self) -> Option<String> {
+    self.remote_meta().map(|m| m.id).filter(|s| !s.is_empty())
+  }
+
   async fn request_raw(&self, method: &str, params: Value) -> Result<Value> {
-    // RpcSession requires Arc<Self> for spawning timeout tasks; callers hold Arc<RpcSession>
-    // and we also expose request_raw via wrapper structs or direct Arc impl.
     Err(PhiliaError::new(
       "InternalError",
       format!("Use Arc<RpcSession>::request_raw for method {method} ({params})"),
@@ -501,6 +514,18 @@ impl RpcEndpoint for SessionEndpoint {
 
   fn is_open(&self) -> bool {
     self.0.is_open()
+  }
+
+  fn supports_reverse_rpc(&self) -> bool {
+    self.0.supports_reverse_rpc()
+  }
+
+  fn remote_name(&self) -> Option<String> {
+    self.0.remote_name()
+  }
+
+  fn remote_id(&self) -> Option<String> {
+    self.0.remote_id()
   }
 
   async fn request_raw(&self, method: &str, params: Value) -> Result<Value> {

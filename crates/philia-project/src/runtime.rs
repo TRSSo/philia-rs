@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 
+use crate::capability_broker::CapabilityBroker;
 use crate::config::{
   MilkyImplConfig, OneBotv11AppConfig, OneBotv11ImplConfig, OneBotv11ServerType, PhiliaRpcConfig,
   PhiliaRpcPath, PhiliaRpcRole, PhiliaRpcType, ServerPath, parse_host_port_addr,
@@ -87,9 +88,18 @@ pub fn build_api_handle_map(api: Arc<dyn PhiliaApi>, router: Arc<EventRouter>) -
     }
   });
 
-  handle.set_default(move |method, params, _endpoint| {
+  let broker = CapabilityBroker::new(Arc::clone(&router));
+  broker.install(&handle);
+
+  handle.set_default(move |method, params, endpoint| {
     let api = Arc::clone(&api);
-    async move { dispatch_api_call(&*api, &method, params).await }
+    let broker = broker.clone();
+    async move {
+      if let Some(intercepted) = broker.intercept_api_call(&method, &params, &endpoint)? {
+        return Ok(intercepted);
+      }
+      dispatch_api_call(&*api, &method, params).await
+    }
   });
 
   handle

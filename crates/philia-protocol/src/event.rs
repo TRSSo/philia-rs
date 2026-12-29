@@ -1,6 +1,6 @@
 use crate::types::{EventSubscription, PhiliaEvent};
 use philia_connect::RpcEndpoint;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use tracing::error;
 
@@ -101,6 +101,23 @@ impl EventRouter {
     Self::collect_for_endpoint(&map, endpoint_id)
   }
 
+  /// Return deduplicated active subscribed endpoints supporting reverse RPC, lazily pruning closed ones.
+  pub fn active_endpoints(&self) -> Vec<Arc<dyn RpcEndpoint>> {
+    let mut map = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    map.retain(|_, entries| {
+      entries.retain(|entry| entry.endpoint.is_open());
+      for entry in entries.iter() {
+        if entry.endpoint.supports_reverse_rpc() && seen.insert(entry.endpoint.id().to_string()) {
+          out.push(Arc::clone(&entry.endpoint));
+        }
+      }
+      !entries.is_empty()
+    });
+    out
+  }
+
   pub fn latest_seq(&self) -> u64 {
     self
       .replay
@@ -138,6 +155,9 @@ impl EventRouter {
     subs: Vec<EventSubscription>,
     endpoint: Arc<dyn RpcEndpoint>,
   ) -> Vec<EventSubscription> {
+    if !endpoint.supports_reverse_rpc() {
+      return Vec::new();
+    }
     let mut map = self.handles.lock().unwrap_or_else(|e| e.into_inner());
     let endpoint_id = endpoint.id();
     for sub in subs {
@@ -220,6 +240,76 @@ impl EventRouter {
       }
     }
     Self::collect_for_endpoint(&map, endpoint_id)
+  }
+
+  /// Dispatch a synthetic event (with `seq` omitted) exclusively to a single target endpoint
+  /// without incrementing `next_seq`, mutating the replay buffer, or broadcasting to siblings.
+  pub fn dispatch_synthetic(&self, target_endpoint_id: &str, event: &PhiliaEvent) -> usize {
+    let mut synthetic = event.clone();
+    synthetic.seq = None;
+
+    let wildcard_key = Self::bucket_key(&synthetic.event_type, None);
+    let specific_key = Self::bucket_key(&synthetic.event_type, Some(&synthetic.scene));
+    let keys: Vec<String> = if wildcard_key == specific_key {
+      vec![wildcard_key]
+    } else {
+      vec![wildcard_key, specific_key]
+    };
+
+    let targets: Vec<(Arc<dyn RpcEndpoint>, String)> = {
+      let mut map = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+      let mut out = Vec::new();
+      for key in &keys {
+        let mut remove_bucket = false;
+        if let Some(entries) = map.get_mut(key) {
+          entries.retain(|entry| entry.endpoint.is_open());
+          for entry in entries.iter() {
+            if !entry.endpoint.supports_reverse_rpc() || entry.endpoint.id() != target_endpoint_id {
+              continue;
+            }
+            if !Self::matches_subscription(&entry.subscription, &synthetic) {
+              continue;
+            }
+            out.push((
+              Arc::clone(&entry.endpoint),
+              entry.subscription.handle.clone(),
+            ));
+          }
+          remove_bucket = entries.is_empty();
+        }
+        if remove_bucket {
+          map.remove(key);
+        }
+      }
+      out
+    };
+
+    if targets.is_empty() {
+      return 0;
+    }
+
+    let Ok(mut payload) = serde_json::to_value(&synthetic) else {
+      return 0;
+    };
+    if let Some(obj) = payload.as_object_mut() {
+      obj.remove("seq");
+    }
+
+    let count = targets.len();
+    for (endpoint, handle) in targets {
+      let p = payload.clone();
+      tokio::spawn(async move {
+        if let Err(err) = endpoint.request_raw(&handle, p).await {
+          error!(
+            endpoint_id = %endpoint.id(),
+            handle = %handle,
+            error = %err,
+            "synthetic event handler returned error"
+          );
+        }
+      });
+    }
+    count
   }
 
   pub async fn publish(&self, event: &PhiliaEvent) {

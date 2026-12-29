@@ -1,3 +1,4 @@
+pub mod capability_broker;
 pub mod config;
 pub mod logger;
 pub mod manager;
@@ -7,6 +8,7 @@ pub mod plugin_host;
 pub mod runtime;
 pub mod schema;
 
+pub use capability_broker::CapabilityBroker;
 pub use config::{
   ConfigBuilder, HttpConfig, LoggerConfig, LoggerLevel, ManagerConfig, ManagerLoggerConfig,
   MilkyImplConfig, OneBotv11AppConfig, OneBotv11ImplConfig, OneBotv11ServerConfig,

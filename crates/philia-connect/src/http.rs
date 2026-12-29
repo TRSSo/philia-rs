@@ -211,6 +211,10 @@ impl RpcEndpoint for HttpDummyEndpoint {
     true
   }
 
+  fn supports_reverse_rpc(&self) -> bool {
+    false
+  }
+
   async fn request_raw(&self, method: &str, _params: Value) -> Result<Value> {
     Err(PhiliaError::new(
       "UnsupportedError",
@@ -920,6 +924,10 @@ impl RpcEndpoint for HttpRpcClient {
 
   fn is_open(&self) -> bool {
     true
+  }
+
+  fn supports_reverse_rpc(&self) -> bool {
+    false
   }
 
   async fn request_raw(&self, method: &str, params: Value) -> Result<Value> {
