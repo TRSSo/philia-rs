@@ -1,6 +1,6 @@
 use crate::types::{EventSubscription, PhiliaEvent};
 use philia_connect::RpcEndpoint;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tracing::error;
 
@@ -19,18 +19,6 @@ struct ReplayState {
   buffer: VecDeque<PhiliaEvent>,
 }
 
-/// Routes incoming [`PhiliaEvent`] values to subscribed [`RpcEndpoint`] listeners.
-///
-/// Mirrors the behavior of TypeScript `EventHandle`:
-/// - Never mutates caller-supplied subscriptions.
-/// - Deduplicates identical `(endpoint_id, subscription)` entries.
-/// - Returns all currently registered subscriptions for the calling endpoint from
-///   [`Self::receive`] and [`Self::unreceive`] (with an empty `subs` slice acting as a pure query).
-/// - Dispatches across both wildcard (`{type}.`) and scene-specific (`{type}.{scene}`) buckets.
-/// - Evaluates `uid` and `gid` [`philia_util::ModeMatch`] filters.
-/// - Prunes disconnected endpoints (`!endpoint.is_open()`) without skipping live listeners.
-/// - Isolates per-subscriber errors so one failure never blocks siblings.
-/// - Assigns monotonic sequence numbers and keeps a bounded 256-entry ring buffer for replay.
 #[derive(Clone, Default)]
 pub struct EventRouter {
   handles: Arc<Mutex<BTreeMap<String, Vec<SubscriptionEntry>>>>,
@@ -101,6 +89,22 @@ impl EventRouter {
     Self::collect_for_endpoint(&map, endpoint_id)
   }
 
+  /// Return deduplicated active subscribed endpoints without mutating replay state.
+  pub fn active_endpoints(&self) -> Vec<Arc<dyn RpcEndpoint>> {
+    let map = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+    let mut uniq: HashMap<String, Arc<dyn RpcEndpoint>> = HashMap::new();
+    for entries in map.values() {
+      for entry in entries {
+        if entry.endpoint.is_open() {
+          uniq
+            .entry(entry.endpoint.id().to_string())
+            .or_insert_with(|| Arc::clone(&entry.endpoint));
+        }
+      }
+    }
+    uniq.into_values().collect()
+  }
+
   pub fn latest_seq(&self) -> u64 {
     self
       .replay
@@ -157,8 +161,6 @@ impl EventRouter {
     Self::collect_for_endpoint(&map, endpoint_id)
   }
 
-  /// Register subscriptions and return both the active subscriptions and any buffered
-  /// events with `seq > resume_from_seq` matching those subscriptions.
   pub fn receive_with_resume(
     &self,
     subs: Vec<EventSubscription>,
@@ -173,7 +175,6 @@ impl EventRouter {
     (list, missed)
   }
 
-  /// Replay missed events (`seq > resume_from_seq`) matching `subs` to `endpoint`.
   pub async fn replay_missed(
     &self,
     since_seq: u64,
@@ -220,6 +221,71 @@ impl EventRouter {
       }
     }
     Self::collect_for_endpoint(&map, endpoint_id)
+  }
+
+  /// Dispatch a synthetic event (with `seq` omitted) exclusively to a single target endpoint
+  /// without incrementing `next_seq`, mutating the replay buffer, or broadcasting to siblings.
+  pub fn dispatch_synthetic(&self, target_endpoint_id: &str, event: &PhiliaEvent) -> usize {
+    let mut synthetic = event.clone();
+    synthetic.seq = None;
+
+    let wildcard_key = Self::bucket_key(&synthetic.event_type, None);
+    let specific_key = Self::bucket_key(&synthetic.event_type, Some(&synthetic.scene));
+    let keys: Vec<String> = if wildcard_key == specific_key {
+      vec![wildcard_key]
+    } else {
+      vec![wildcard_key, specific_key]
+    };
+
+    let targets: Vec<(Arc<dyn RpcEndpoint>, String)> = {
+      let map = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+      let mut out = Vec::new();
+      for key in &keys {
+        let Some(entries) = map.get(key) else {
+          continue;
+        };
+        for entry in entries {
+          if !entry.endpoint.is_open() || entry.endpoint.id() != target_endpoint_id {
+            continue;
+          }
+          if !Self::matches_subscription(&entry.subscription, &synthetic) {
+            continue;
+          }
+          out.push((
+            Arc::clone(&entry.endpoint),
+            entry.subscription.handle.clone(),
+          ));
+        }
+      }
+      out
+    };
+
+    if targets.is_empty() {
+      return 0;
+    }
+
+    let Ok(mut payload) = serde_json::to_value(&synthetic) else {
+      return 0;
+    };
+    if let Some(obj) = payload.as_object_mut() {
+      obj.remove("seq");
+    }
+
+    let count = targets.len();
+    for (endpoint, handle) in targets {
+      let p = payload.clone();
+      tokio::spawn(async move {
+        if let Err(err) = endpoint.request_raw(&handle, p).await {
+          error!(
+            endpoint_id = %endpoint.id(),
+            handle = %handle,
+            error = %err,
+            "synthetic event handler returned error"
+          );
+        }
+      });
+    }
+    count
   }
 
   pub async fn publish(&self, event: &PhiliaEvent) {
