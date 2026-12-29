@@ -804,13 +804,29 @@ async fn kv_store_policy_persistence_and_permissions() {
   ));
   std::fs::create_dir_all(&root).unwrap();
 
-  // KvStore atomic persistence
-  let kv = KvStore::open(root.join("kv.json"));
+  // KvStore redb persistence + concurrent same-path handle deduplication
+  let kv_file = root.join("kv.redb");
+  let kv = KvStore::open(&kv_file);
+  assert!(!kv_file.exists());
+  assert!(!kv.has("counter"));
+  assert!(kv.keys().is_empty());
   kv.set("counter", json!(42)).unwrap();
-  let kv_reloaded = KvStore::open(root.join("kv.json"));
+  kv.set_as("tags", &vec!["alpha", "beta"]).unwrap();
+  assert!(kv_file.is_file());
+  assert!(kv.has("counter"));
+  assert_eq!(kv.keys(), vec!["counter".to_string(), "tags".to_string()]);
+  let kv_reloaded = KvStore::open(&kv_file);
   assert_eq!(kv_reloaded.get("counter"), Some(json!(42)));
+  assert_eq!(
+    kv_reloaded.get_as::<Vec<String>>("tags").unwrap(),
+    Some(vec!["alpha".to_string(), "beta".to_string()])
+  );
   assert!(kv_reloaded.delete("counter").unwrap());
+  assert!(!kv_reloaded.has("counter"));
   assert_eq!(kv_reloaded.get("counter"), None);
+  kv_reloaded.clear().unwrap();
+  assert!(kv_reloaded.keys().is_empty());
+  kv.close();
 
   // Policy enable_groups / disable_groups (deny overrides allow)
   let p = SubPluginPolicy {
@@ -906,4 +922,150 @@ async fn kv_store_policy_persistence_and_permissions() {
   assert_eq!(th.sent_messages().len(), 1);
 
   let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn plugin_app_host_redb_data_dir_isolates_namespaces_and_persists_across_restarts() {
+  use philia_plugin::{
+    CommandConfig, CommandMatcher, PluginAppConfig, PluginAppHost, PluginBuilder, SubPluginPolicy,
+  };
+  use philia_protocol::MessageSegment;
+  use serde_json::json;
+
+  let data_dir = std::env::temp_dir().join(format!(
+    "philia-redb-host-{}",
+    std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .unwrap()
+      .as_nanos()
+  ));
+
+  {
+    let cfg = PluginAppConfig::new("kv-app", "KvApp", CommandConfig::default())
+      .with_data_dir(data_dir.clone());
+    let mut host = PluginAppHost::new(cfg).unwrap();
+    assert_eq!(host.data_dir(), Some(data_dir.as_path()));
+
+    host
+      .manager
+      .set_sub_plugin_policy(
+        "alpha",
+        SubPluginPolicy {
+          enabled: true,
+          enable_groups: Vec::new(),
+          disable_groups: Vec::new(),
+          config: json!({ "greeting": "hi-alpha" }),
+        },
+      )
+      .unwrap();
+    assert!(data_dir.join("plugins.yml").is_file());
+
+    host.manager.register(
+      PluginBuilder::new("alpha", "alpha plugin")
+        .on_start(|ctx| async move {
+          ctx.kv.set("boot", json!("v1"))?;
+          Ok(())
+        })
+        .command(
+          CommandMatcher::Exact("alpha".to_string()),
+          None,
+          |ctx, _m| async move {
+            let greeting: String = ctx.plugin_config["greeting"]
+              .as_str()
+              .unwrap_or_default()
+              .to_string();
+            ctx.kv.set("shared_key", json!("alpha-val"))?;
+            ctx.kv.set("extra", json!(123))?;
+            let keys = ctx.kv.keys();
+            let dir_tail = ctx
+              .data_dir
+              .file_name()
+              .and_then(|s| s.to_str())
+              .unwrap_or_default()
+              .to_string();
+            ctx
+              .reply(vec![MessageSegment::text(format!(
+                "{greeting}|{dir_tail}|{}",
+                keys.join(",")
+              ))])
+              .await?;
+            Ok(())
+          },
+        )
+        .build(),
+    );
+
+    host.manager.register(
+      PluginBuilder::new("beta", "beta plugin")
+        .command(
+          CommandMatcher::Exact("beta".to_string()),
+          None,
+          |ctx, _m| async move {
+            ctx.kv.set("shared_key", json!("beta-val"))?;
+            assert!(ctx.kv.has("shared_key"));
+            ctx.kv.clear()?;
+            assert!(ctx.kv.keys().is_empty());
+            Ok(())
+          },
+        )
+        .build(),
+    );
+
+    host.start().await;
+    let api = Arc::new(MockApi::default());
+    host
+      .connect_client("c1", Arc::clone(&api) as Arc<_>, make_self())
+      .await;
+
+    assert!(
+      host
+        .dispatch_event(
+          "c1",
+          make_event("message", "user", "u1", None, "/alpha run")
+        )
+        .await
+    );
+    assert!(
+      host
+        .dispatch_event("c1", make_event("message", "user", "u1", None, "/beta run"))
+        .await
+    );
+
+    let sent = api.sent.lock().await.clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+      sent[0].2,
+      vec![MessageSegment::text("hi-alpha|alpha|boot,extra,shared_key")]
+    );
+    assert!(data_dir.join("kv.redb").is_file());
+
+    // Beta's clear() must never erase alpha's namespace keys
+    let alpha_kv = host.plugin_kv("alpha");
+    assert_eq!(alpha_kv.get("shared_key"), Some(json!("alpha-val")));
+    assert_eq!(alpha_kv.get("extra"), Some(json!(123)));
+    assert_eq!(host.plugin_kv("beta").keys(), Vec::<String>::new());
+
+    host.stop().await;
+  }
+
+  // Reopen a fresh PluginAppHost on the same data_dir to verify redb lock release & durable state + policy reload
+  {
+    let host2 = PluginAppHost::with_data_dir(
+      PluginAppConfig::new("kv-app", "KvApp", CommandConfig::default()),
+      &data_dir,
+    )
+    .unwrap();
+    assert_eq!(
+      host2.manager.get_sub_plugin_policy("alpha").config,
+      json!({ "greeting": "hi-alpha" })
+    );
+    let alpha_kv = host2.plugin_kv("alpha");
+    assert_eq!(alpha_kv.get("boot"), Some(json!("v1")));
+    assert_eq!(alpha_kv.get("shared_key"), Some(json!("alpha-val")));
+    assert!(alpha_kv.delete("extra").unwrap());
+    assert!(!alpha_kv.has("extra"));
+    host2.stop().await;
+  }
+
+  let _ = std::fs::remove_dir_all(&data_dir);
 }

@@ -163,6 +163,16 @@ impl PluginManager {
     }
   }
 
+  fn global_ctx_for(&self, plugin_name: &str) -> GlobalContext {
+    let policy = self.get_sub_plugin_policy(plugin_name);
+    self.ctx.for_plugin(plugin_name, Some(&policy.config))
+  }
+
+  fn base_ctx_for(&self, base: &BaseContext, plugin_name: &str) -> BaseContext {
+    let policy = self.get_sub_plugin_policy(plugin_name);
+    base.for_plugin(plugin_name, Some(&policy.config))
+  }
+
   /// Attach `<project_dir>/data/plugins.yml` for atomic policy persistence and restore saved policies.
   pub fn attach_policy_path(&self, path: impl Into<PathBuf>) -> Result<()> {
     let p = path.into();
@@ -410,12 +420,13 @@ impl PluginManager {
 
     if changed {
       let had_running_schedules = self.active_schedule_count().await > 0;
+      let scoped_ctx = self.global_ctx_for(&plugin.name);
       if !enabled {
         if let Some(ref on_stop) = plugin.on_stop {
-          let _ = tokio::spawn((on_stop)(self.ctx.clone())).await;
+          let _ = tokio::spawn((on_stop)(scoped_ctx)).await;
         }
       } else if let Some(ref on_start) = plugin.on_start {
-        let _ = tokio::spawn((on_start)(self.ctx.clone())).await;
+        let _ = tokio::spawn((on_start)(scoped_ctx)).await;
       }
       if had_running_schedules || (enabled && !plugin.schedules.is_empty()) {
         self.start_schedules().await;
@@ -506,7 +517,7 @@ impl PluginManager {
       let interval_dur = sched.def.interval;
       let handler = Arc::clone(&sched.def.handler);
       let plugin_name = sched.plugin_name.clone();
-      let ctx = self.ctx.clone();
+      let ctx = self.global_ctx_for(&plugin_name);
       let handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval_dur);
         // First tick completes immediately; consume it so the handler fires after `interval_dur`.
@@ -548,7 +559,7 @@ impl PluginManager {
       if !self.is_plugin_enabled(&hook.plugin_name) {
         continue;
       }
-      let fut = (hook.handler)(self.ctx.clone());
+      let fut = (hook.handler)(self.global_ctx_for(&hook.plugin_name));
       match tokio::spawn(fut).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => {
@@ -568,7 +579,7 @@ impl PluginManager {
       if !self.is_plugin_enabled(&hook.plugin_name) {
         continue;
       }
-      let fut = (hook.handler)(self.ctx.clone());
+      let fut = (hook.handler)(self.global_ctx_for(&hook.plugin_name));
       match tokio::spawn(fut).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => {
@@ -579,6 +590,7 @@ impl PluginManager {
         }
       }
     }
+    self.ctx.kv.close();
   }
 
   pub async fn exec_connect(&self, base: &BaseContext) {
@@ -586,7 +598,7 @@ impl PluginManager {
       if !self.is_plugin_enabled(&hook.plugin_name) {
         continue;
       }
-      let fut = (hook.handler)(base.clone());
+      let fut = (hook.handler)(self.base_ctx_for(base, &hook.plugin_name));
       match tokio::spawn(fut).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => {
@@ -604,7 +616,7 @@ impl PluginManager {
       if !self.is_plugin_enabled(&hook.plugin_name) {
         continue;
       }
-      let fut = (hook.handler)(base.clone());
+      let fut = (hook.handler)(self.base_ctx_for(base, &hook.plugin_name));
       match tokio::spawn(fut).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => {

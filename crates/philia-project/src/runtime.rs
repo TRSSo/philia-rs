@@ -959,6 +959,10 @@ impl LivePluginAppProject {
     })
   }
 
+  pub fn with_data_dir(config: PluginAppConfig, data_dir: impl Into<PathBuf>) -> Result<Self> {
+    Self::new(config.with_data_dir(data_dir))
+  }
+
   pub fn host(&self) -> &Arc<PluginAppHost> {
     &self.host
   }

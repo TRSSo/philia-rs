@@ -30,6 +30,7 @@ flate2 = "1"
 futures-util = "0"
 http = "1"
 md-5 = "0"
+redb = "5"
 regex = "1"
 reqwest = { version = "0", default-features = false, features = ["json", "rustls-tls"] }
 rmp-serde = "1"

@@ -1,5 +1,6 @@
 //! Lightweight testing harness for Philia Rust plugin authors.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -93,19 +94,32 @@ impl TestHost {
       name: "TestBot".to_string(),
       ..Default::default()
     };
-    let base = BaseContext::new(
+    let global_ctx = GlobalContext::new();
+    let mut base = BaseContext::new(
       "test-client",
       Arc::clone(&api) as Arc<dyn PhiliaApi>,
       self_info,
     );
+    base.kv = Arc::clone(&global_ctx.kv);
     let hooks = HookRegistry::new();
     Self {
-      manager: PluginManager::new(GlobalContext::new()),
+      manager: PluginManager::new(global_ctx),
       api,
       base,
       hooks,
       command_config: CommandConfig::default(),
     }
+  }
+
+  /// Configure a persistent `data_dir` (`<data_dir>/kv.redb` + `<data_dir>/plugins.yml`) on this test host.
+  pub fn with_data_dir(mut self, data_dir: impl Into<PathBuf>) -> Result<Self> {
+    let dir = data_dir.into();
+    let global_ctx = GlobalContext::new().with_data_dir(dir.clone());
+    self.base.data_dir = dir.clone();
+    self.base.kv = Arc::clone(&global_ctx.kv);
+    self.manager.ctx = global_ctx;
+    self.manager.attach_policy_path(dir.join("plugins.yml"))?;
+    Ok(self)
   }
 
   pub fn with_plugin_def(mut self, def: PluginDef) -> Self {

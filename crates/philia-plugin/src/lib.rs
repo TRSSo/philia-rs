@@ -8,7 +8,7 @@ pub mod types;
 pub use app::{PluginAppConfig, PluginAppHost};
 pub use context::{
   BaseContext, BoxFuture, GlobalContext, HookCancelHandle, HookHandler, HookOptions, HookRegistry,
-  KvStore, PluginContext,
+  KvStore, PluginContext, sanitize_plugin_namespace,
 };
 pub use event::{EventDispatcher, extract_text_message, resolve_permission_level};
 pub use manager::{
