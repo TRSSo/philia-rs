@@ -500,7 +500,176 @@ pub struct LaunchWebUiOptions {
   pub config: Option<PathBuf>,
   pub static_dir: Option<PathBuf>,
   pub native: bool,
+  pub open: bool,
   pub print_only: bool,
+}
+
+/// Normalize a bind host for display/browser URLs (`0.0.0.0` and `::` map to `127.0.0.1`,
+/// and bare IPv6 literals are bracketed).
+pub fn format_webui_display_host(raw_host: &str) -> String {
+  let trimmed = raw_host.trim();
+  let bare = trimmed
+    .strip_prefix('[')
+    .and_then(|s| s.strip_suffix(']'))
+    .unwrap_or(trimmed);
+  let lower = bare.to_ascii_lowercase();
+  if lower.is_empty() || lower == "0.0.0.0" || lower == "::" || lower == "0:0:0:0:0:0:0:0" {
+    return "127.0.0.1".to_string();
+  }
+  if bare.contains(':') {
+    format!("[{bare}]")
+  } else {
+    bare.to_string()
+  }
+}
+
+/// Percent-encode a query parameter value per RFC 3986 unreserved characters.
+pub fn percent_encode_query_component(raw: &str) -> String {
+  let mut out = String::with_capacity(raw.len());
+  for &b in raw.as_bytes() {
+    if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+      out.push(char::from(b));
+    } else {
+      out.push_str(&format!("%{b:02X}"));
+    }
+  }
+  out
+}
+
+/// Build the display URL and magic-token login URL for a WebUI listener.
+pub fn format_webui_urls(host: &str, port: u16, token: Option<&str>) -> (String, String) {
+  let display_host = format_webui_display_host(host);
+  let base_url = format!("http://{display_host}:{port}");
+  let login_url = match token.map(str::trim).filter(|s| !s.is_empty()) {
+    Some(tk) => format!("{base_url}/?token={}", percent_encode_query_component(tk)),
+    None => base_url.clone(),
+  };
+  (base_url, login_url)
+}
+
+/// Validate that a browser target URL uses `http://` or `https://` and has no unsafe characters.
+pub fn validate_browser_url(raw_url: &str) -> Result<String> {
+  let trimmed = raw_url.trim();
+  if trimmed.is_empty() {
+    return Err(PhiliaError::msg("browser URL must not be empty"));
+  }
+  if trimmed
+    .chars()
+    .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\''))
+  {
+    return Err(PhiliaError::msg(
+      "browser URL contains unsafe control, quote, or whitespace characters",
+    ));
+  }
+  let authority = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+    &trimmed[7..]
+  } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    &trimmed[8..]
+  } else {
+    return Err(PhiliaError::msg(
+      "browser URL must start with http:// or https://",
+    ));
+  };
+  if authority.is_empty() || authority.starts_with('/') {
+    return Err(PhiliaError::msg("browser URL is missing host authority"));
+  }
+  Ok(trimmed.to_string())
+}
+
+/// Resolve the OS-specific browser launcher command and argument list.
+///
+/// On Windows, uses `%SystemRoot%\System32\rundll32.exe url.dll,FileProtocolHandler <url>`
+/// instead of `explorer.exe`, because `explorer.exe` treats `=` and `,` in unquoted query strings
+/// (such as `?token=...`) as argument delimiters and falls back to opening File Explorer.
+pub fn build_open_browser_command_for(
+  url: &str,
+  target_os: &str,
+  system_root: Option<&str>,
+) -> Result<(String, Vec<String>)> {
+  let safe_url = validate_browser_url(url)?;
+  match target_os {
+    "windows" => {
+      let root = system_root
+        .map(str::trim)
+        .unwrap_or("")
+        .trim_end_matches(['\\', '/'])
+        .replace('/', "\\");
+      let program = if root.is_empty() {
+        "rundll32.exe".to_string()
+      } else {
+        format!("{root}\\System32\\rundll32.exe")
+      };
+      Ok((
+        program,
+        vec!["url.dll,FileProtocolHandler".to_string(), safe_url],
+      ))
+    }
+    "macos" => Ok(("open".to_string(), vec![safe_url])),
+    _ => Ok(("xdg-open".to_string(), vec![safe_url])),
+  }
+}
+
+/// Resolve the browser launcher command for the current host OS.
+pub fn build_open_browser_command(url: &str) -> Result<(String, Vec<String>)> {
+  let sys_root = std::env::var("SystemRoot")
+    .ok()
+    .or_else(|| std::env::var("WINDIR").ok());
+  build_open_browser_command_for(url, std::env::consts::OS, sys_root.as_deref())
+}
+
+/// Launch the system default browser for `url` without blocking the server.
+pub fn open_browser(url: &str) -> Result<()> {
+  if std::env::var_os("CI").is_some_and(|v| !v.is_empty() && v != "0" && v != "false") {
+    return Ok(());
+  }
+  let (program, args) = build_open_browser_command(url)?;
+  let mut cmd = std::process::Command::new(&program);
+  cmd
+    .args(&args)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+  #[cfg(windows)]
+  {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+  }
+  cmd
+    .spawn()
+    .map_err(|e| PhiliaError::msg(format!("failed to launch browser via {program}: {e}")))?;
+  Ok(())
+}
+
+/// Build CLI arguments forwarded to `node <Philia-WebUI/lib/bin.js>`.
+pub fn build_node_webui_args(
+  entry: &Path,
+  root_abs: &Path,
+  opts: &LaunchWebUiOptions,
+) -> Vec<String> {
+  let mut args = vec![
+    entry.to_string_lossy().to_string(),
+    "--root".to_string(),
+    root_abs.to_string_lossy().to_string(),
+    "--host".to_string(),
+    opts.host.clone(),
+    "--port".to_string(),
+    opts.port.to_string(),
+  ];
+  if let Some(ref tk) = opts.token
+    && !tk.trim().is_empty()
+  {
+    args.push("--token".to_string());
+    args.push(tk.trim().to_string());
+  }
+  if let Some(ref cfg) = opts.config {
+    args.push("--config".to_string());
+    args.push(cfg.to_string_lossy().to_string());
+  }
+  if opts.open {
+    args.push("--open".to_string());
+  }
+  args
 }
 
 fn node_available() -> bool {
@@ -544,6 +713,7 @@ pub async fn launch_webui_console(opts: &LaunchWebUiOptions) -> Result<()> {
       &root_abs,
       opts.static_dir.as_deref().or(cfg.static_dir.as_deref()),
     );
+    let (display_url, _) = format_webui_urls(&host, port, token.as_deref());
 
     if opts.print_only {
       println!("WebUI mode: native");
@@ -551,35 +721,24 @@ pub async fn launch_webui_console(opts: &LaunchWebUiOptions) -> Result<()> {
       if let Some(ref sd) = static_dir {
         println!("Static dir: {}", sd.display());
       }
-      println!("URL: http://{host}:{port}");
+      println!("URL: {display_url}");
       return Ok(());
     }
 
-    return crate::webui_native::run_native_webui_server(&root_abs, &host, port, token, static_dir)
-      .await;
+    return crate::webui_native::run_native_webui_server_with_options(
+      &root_abs, &host, port, token, static_dir, opts.open,
+    )
+    .await;
   }
 
   let entry = entry.expect("entry must exist when not using native mode");
-  let mut args = vec![
-    entry.to_string_lossy().to_string(),
-    "--root".to_string(),
-    root_abs.to_string_lossy().to_string(),
-    "--host".to_string(),
-    opts.host.clone(),
-    "--port".to_string(),
-    opts.port.to_string(),
-  ];
-  if let Some(ref tk) = opts.token
-    && !tk.trim().is_empty()
-  {
-    args.push("--token".to_string());
-    args.push(tk.trim().to_string());
-  }
+  let args = build_node_webui_args(&entry, &root_abs, opts);
 
   if opts.print_only {
+    let (display_url, _) = format_webui_urls(&opts.host, opts.port, None);
     println!("WebUI mode: node");
     println!("WebUI entrypoint: {}", entry.display());
-    println!("URL: http://{}:{}", opts.host, opts.port);
+    println!("URL: {display_url}");
     return Ok(());
   }
 
@@ -604,4 +763,109 @@ pub async fn launch_webui_console(opts: &LaunchWebUiOptions) -> Result<()> {
     }
   }
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn display_host_normalizes_wildcards_and_ipv6() {
+    assert_eq!(format_webui_display_host(""), "127.0.0.1");
+    assert_eq!(format_webui_display_host("0.0.0.0"), "127.0.0.1");
+    assert_eq!(format_webui_display_host("::"), "127.0.0.1");
+    assert_eq!(format_webui_display_host("[::]"), "127.0.0.1");
+    assert_eq!(format_webui_display_host("0:0:0:0:0:0:0:0"), "127.0.0.1");
+    assert_eq!(format_webui_display_host("::1"), "[::1]");
+    assert_eq!(format_webui_display_host("[::1]"), "[::1]");
+    assert_eq!(format_webui_display_host("127.0.0.1"), "127.0.0.1");
+    assert_eq!(format_webui_display_host("localhost"), "localhost");
+  }
+
+  #[test]
+  fn webui_urls_encode_magic_token_query() {
+    let (base, login) = format_webui_urls("0.0.0.0", 2538, Some("tok=1&b=2,3"));
+    assert_eq!(base, "http://127.0.0.1:2538");
+    assert_eq!(login, "http://127.0.0.1:2538/?token=tok%3D1%26b%3D2%2C3");
+
+    let (ipv6_base, ipv6_login) = format_webui_urls("::1", 2530, None);
+    assert_eq!(ipv6_base, "http://[::1]:2530");
+    assert_eq!(ipv6_login, "http://[::1]:2530");
+  }
+
+  #[test]
+  fn open_browser_command_uses_rundll32_on_windows_and_validates_urls() {
+    let url = "http://127.0.0.1:2530/?token=01JABCDEF=1,2";
+    let (win_prog, win_args) =
+      build_open_browser_command_for(url, "windows", Some("C:/Windows/")).unwrap();
+    assert_eq!(win_prog, r"C:\Windows\System32\rundll32.exe");
+    assert_eq!(
+      win_args,
+      vec!["url.dll,FileProtocolHandler".to_string(), url.to_string()]
+    );
+
+    let (fallback_prog, _) = build_open_browser_command_for(url, "windows", Some("  ")).unwrap();
+    assert_eq!(fallback_prog, "rundll32.exe");
+
+    let (mac_prog, mac_args) = build_open_browser_command_for(url, "macos", None).unwrap();
+    assert_eq!(mac_prog, "open");
+    assert_eq!(mac_args, vec![url.to_string()]);
+
+    let (linux_prog, linux_args) = build_open_browser_command_for(url, "linux", None).unwrap();
+    assert_eq!(linux_prog, "xdg-open");
+    assert_eq!(linux_args, vec![url.to_string()]);
+
+    for bad in [
+      "",
+      "file:///C:/Windows/System32/calc.exe",
+      "javascript:alert(1)",
+      "http://",
+      "http:///missing-host",
+      "http://127.0.0.1:2530/?token=a b",
+      "http://127.0.0.1:2530/?token=\"quoted\"",
+      "http://127.0.0.1:2530/\r\ninjected",
+    ] {
+      assert!(
+        build_open_browser_command_for(bad, "windows", Some(r"C:\Windows")).is_err(),
+        "expected invalid URL to be rejected: {bad:?}"
+      );
+    }
+  }
+
+  #[test]
+  fn build_node_webui_args_forwards_config_token_and_open() {
+    let opts = LaunchWebUiOptions {
+      root: PathBuf::from("/workspace"),
+      host: "0.0.0.0".to_string(),
+      port: 2530,
+      token: Some("secret-token".to_string()),
+      config: Some(PathBuf::from("/workspace/Project/WebUI/config.yml")),
+      static_dir: None,
+      native: false,
+      open: true,
+      print_only: false,
+    };
+    let args = build_node_webui_args(
+      Path::new("/workspace/plugin/Philia-WebUI/lib/bin.js"),
+      Path::new("/workspace"),
+      &opts,
+    );
+    assert_eq!(
+      args,
+      vec![
+        "/workspace/plugin/Philia-WebUI/lib/bin.js",
+        "--root",
+        "/workspace",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "2530",
+        "--token",
+        "secret-token",
+        "--config",
+        "/workspace/Project/WebUI/config.yml",
+        "--open",
+      ]
+    );
+  }
 }

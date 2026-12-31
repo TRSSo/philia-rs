@@ -136,7 +136,10 @@ fn extract_request_token(headers: &HeaderMap) -> Option<String> {
         && k.trim() == SESSION_COOKIE_NAME
         && !v.trim().is_empty()
       {
-        return Some(v.trim().to_string());
+        let raw_val = v.trim();
+        return Some(
+          percent_decode_query_component(raw_val).unwrap_or_else(|| raw_val.to_string()),
+        );
       }
     }
   }
@@ -215,9 +218,7 @@ async fn auth_login(
     "authenticated": true,
   }))
   .into_response();
-  if let Ok(cookie) = HeaderValue::from_str(&format!(
-    "{SESSION_COOKIE_NAME}={expected}; Path=/; HttpOnly; SameSite=Lax"
-  )) {
+  if let Some(cookie) = build_session_cookie(expected) {
     resp.headers_mut().insert(header::SET_COOKIE, cookie);
   }
   resp
@@ -576,10 +577,84 @@ fn safe_join(base: &Path, req_path: &str) -> Option<PathBuf> {
   Some(out)
 }
 
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+  match b {
+    b'0'..=b'9' => Some(b - b'0'),
+    b'a'..=b'f' => Some(b - b'a' + 10),
+    b'A'..=b'F' => Some(b - b'A' + 10),
+    _ => None,
+  }
+}
+
+fn percent_decode_query_component(input: &str) -> Option<String> {
+  let bytes = input.as_bytes();
+  let mut out = Vec::with_capacity(bytes.len());
+  let mut i = 0;
+  while i < bytes.len() {
+    match bytes[i] {
+      b'+' => {
+        out.push(b' ');
+        i += 1;
+      }
+      b'%' if i + 2 < bytes.len() => {
+        let hi = decode_hex_nibble(bytes[i + 1])?;
+        let lo = decode_hex_nibble(bytes[i + 2])?;
+        out.push((hi << 4) | lo);
+        i += 3;
+      }
+      b => {
+        out.push(b);
+        i += 1;
+      }
+    }
+  }
+  String::from_utf8(out).ok()
+}
+
+fn extract_query_param(query: &str, key: &str) -> Option<String> {
+  for pair in query.split('&') {
+    if pair.is_empty() {
+      continue;
+    }
+    let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
+    let decoded_k = percent_decode_query_component(raw_k)?;
+    if decoded_k == key {
+      return percent_decode_query_component(raw_v);
+    }
+  }
+  None
+}
+
+fn build_session_cookie(expected_token: &str) -> Option<HeaderValue> {
+  let encoded = crate::runner::percent_encode_query_component(expected_token);
+  HeaderValue::from_str(&format!(
+    "{SESSION_COOKIE_NAME}={encoded}; Path=/; HttpOnly; SameSite=Lax"
+  ))
+  .ok()
+}
+
 async fn serve_static_or_fallback(
   State(state): State<Arc<NativeWebUiState>>,
   uri: Uri,
 ) -> Response {
+  if uri.path() == "/"
+    && let Some(query) = uri.query()
+    && let Some(url_token) = extract_query_param(query, "token")
+    && !url_token.trim().is_empty()
+    && let Some(expected) = state.token.as_deref().filter(|s| !s.is_empty())
+    && constant_time_eq(url_token.trim(), expected)
+  {
+    let mut resp = Response::new(axum::body::Body::empty());
+    *resp.status_mut() = StatusCode::FOUND;
+    resp
+      .headers_mut()
+      .insert(header::LOCATION, HeaderValue::from_static("/"));
+    if let Some(cookie) = build_session_cookie(expected) {
+      resp.headers_mut().insert(header::SET_COOKIE, cookie);
+    }
+    return resp;
+  }
+
   if let Some(ref dist_dir) = state.static_dir
     && dist_dir.is_dir()
   {
@@ -712,6 +787,18 @@ pub async fn run_native_webui_server(
   token: Option<String>,
   static_dir: Option<PathBuf>,
 ) -> Result<()> {
+  run_native_webui_server_with_options(root, host, port, token, static_dir, false).await
+}
+
+/// Start the built-in native WebUI server, optionally opening the magic login URL in the default browser.
+pub async fn run_native_webui_server_with_options(
+  root: &Path,
+  host: &str,
+  port: u16,
+  token: Option<String>,
+  static_dir: Option<PathBuf>,
+  open: bool,
+) -> Result<()> {
   let addr = if host.contains(':') && !host.starts_with('[') {
     format!("[{host}]:{port}")
   } else {
@@ -724,8 +811,16 @@ pub async fn run_native_webui_server(
     .local_addr()
     .map_err(|e| PhiliaError::msg(format!("failed to read bound address: {e}")))?;
 
+  let (display_url, login_url) =
+    crate::runner::format_webui_urls(&bound.ip().to_string(), bound.port(), token.as_deref());
   let app = build_native_webui_router(root.to_path_buf(), token, static_dir);
-  println!("Native WebUI listening at http://{bound}");
+  println!("Native WebUI listening at {display_url}");
+  if login_url != display_url {
+    println!("Native WebUI magic login URL: {login_url}");
+  }
+  if open && let Err(err) = crate::runner::open_browser(&login_url) {
+    eprintln!("warning: {err}");
+  }
   axum::serve(listener, app)
     .with_graceful_shutdown(wait_shutdown_signal())
     .await
@@ -795,6 +890,40 @@ mod tests {
     )
     .await;
     assert!(res.contains("Demo"), "unexpected: {res}");
+
+    // Magic login URL exchange: GET /?token=demo-token -> 302 + Set-Cookie
+    let res = raw_http(
+      addr,
+      "GET /?token=demo-token HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(res.starts_with("HTTP/1.1 302"), "unexpected: {res}");
+    let res_lower = res.to_ascii_lowercase();
+    assert!(res_lower.contains("location: /"), "unexpected: {res}");
+    assert!(
+      res.contains("philia_webui_token=demo-token; Path=/; HttpOnly; SameSite=Lax"),
+      "unexpected: {res}"
+    );
+
+    // Cookie sent on subsequent API calls authenticates cleanly
+    let res = raw_http(
+      addr,
+      "GET /api/v1/overview HTTP/1.1\r\nHost: localhost\r\nCookie: philia_webui_token=demo-token\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(res.starts_with("HTTP/1.1 200"), "unexpected: {res}");
+
+    // Invalid magic token does not set session cookie
+    let res = raw_http(
+      addr,
+      "GET /?token=wrong-token HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(res.starts_with("HTTP/1.1 200"), "unexpected: {res}");
+    assert!(
+      !res.to_ascii_lowercase().contains("set-cookie:"),
+      "unexpected cookie on invalid token: {res}"
+    );
 
     server.abort();
     let _ = std::fs::remove_dir_all(&root);

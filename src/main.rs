@@ -57,6 +57,9 @@ enum Commands {
     /// Run built-in native Rust WebUI server without Node.js
     #[arg(long)]
     native: bool,
+    /// Open the WebUI URL in the system default browser
+    #[arg(long)]
+    open: bool,
     /// Resolve and print the WebUI entrypoint and URL without spawning the server
     #[arg(long)]
     print_only: bool,
@@ -227,6 +230,7 @@ async fn run_cli(cli: Cli) -> Result<()> {
       config,
       static_dir,
       native,
+      open,
       print_only,
     }) => {
       launch_webui_console(&LaunchWebUiOptions {
@@ -237,6 +241,7 @@ async fn run_cli(cli: Cli) -> Result<()> {
         config,
         static_dir,
         native,
+        open,
         print_only,
       })
       .await
@@ -524,6 +529,41 @@ async fn main() -> ExitCode {
     Err(err) => {
       eprintln!("error: {err}");
       ExitCode::FAILURE
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn cli_parses_webui_open_flag() {
+    let cli = Cli::try_parse_from([
+      "philia-rs",
+      "webui",
+      "--native",
+      "--open",
+      "--host",
+      "0.0.0.0",
+      "--port",
+      "2538",
+    ])
+    .expect("webui CLI args should parse");
+    match cli.command {
+      Some(Commands::Webui {
+        host,
+        port,
+        native,
+        open,
+        ..
+      }) => {
+        assert_eq!(host, "0.0.0.0");
+        assert_eq!(port, 2538);
+        assert!(native);
+        assert!(open);
+      }
+      other => panic!("unexpected parsed command: {other:?}"),
     }
   }
 }
