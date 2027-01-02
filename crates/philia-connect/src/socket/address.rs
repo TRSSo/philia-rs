@@ -383,6 +383,14 @@ pub fn unix_socket_bind_path(resolved: &Path) -> PathBuf {
   }
 }
 
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+pub struct BoundUnixSocket {
+  pub path: PathBuf,
+  pub dev: u64,
+  pub ino: u64,
+}
+
 /// Remove an existing Unix socket file at `socket_path` only if it is an actual `S_IFSOCK` socket
 /// (never unlinking regular files or symlinks), matching TypeScript `lstatSync(path)?.isSocket()`.
 #[cfg(unix)]
@@ -392,6 +400,116 @@ pub fn remove_stale_unix_socket(socket_path: &Path) {
     && meta.file_type().is_socket()
   {
     let _ = std::fs::remove_file(socket_path);
+  }
+}
+
+/// Probe an existing Unix socket path before binding.
+///
+/// Refuses to unlink non-socket files or sockets owned by a live listener (`AddrInUse`).
+/// Only unlinks genuinely stale (`ConnectionRefused` / `NotFound`) socket files.
+#[cfg(unix)]
+pub async fn prepare_unix_socket_bind(socket_path: &Path) -> Result<()> {
+  use std::io::ErrorKind;
+  use std::os::unix::fs::FileTypeExt;
+  use std::time::Duration;
+
+  let meta = match std::fs::symlink_metadata(socket_path) {
+    Ok(m) => m,
+    Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+    Err(err) => {
+      return Err(PhiliaError::new(
+        "BindError",
+        format!("Failed to stat {}: {err}", socket_path.display()),
+      ));
+    }
+  };
+  if !meta.file_type().is_socket() {
+    return Err(PhiliaError::new(
+      "BindError",
+      format!(
+        "Refusing to unlink non-socket file: {}",
+        socket_path.display()
+      ),
+    ));
+  }
+
+  match tokio::time::timeout(
+    Duration::from_millis(150),
+    tokio::net::UnixStream::connect(socket_path),
+  )
+  .await
+  {
+    Ok(Ok(_stream)) => Err(PhiliaError::new(
+      "BindError",
+      format!(
+        "Unix socket already in use (AddrInUse): {}",
+        socket_path.display()
+      ),
+    )),
+    Err(_elapsed) => Err(PhiliaError::new(
+      "BindError",
+      format!(
+        "Unix socket appears live/busy (AddrInUse): {}",
+        socket_path.display()
+      ),
+    )),
+    Ok(Err(err))
+      if matches!(
+        err.kind(),
+        ErrorKind::ConnectionRefused | ErrorKind::NotFound
+      ) =>
+    {
+      match std::fs::remove_file(socket_path) {
+        Ok(()) => Ok(()),
+        Err(rm_err) if rm_err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(rm_err) => Err(PhiliaError::new(
+          "BindError",
+          format!(
+            "Failed to remove stale Unix socket {}: {rm_err}",
+            socket_path.display()
+          ),
+        )),
+      }
+    }
+    Ok(Err(err)) => Err(PhiliaError::new(
+      "BindError",
+      format!(
+        "Failed to probe existing Unix socket {}: {err}",
+        socket_path.display()
+      ),
+    )),
+  }
+}
+
+/// Capture `(path, dev, ino)` immediately after `UnixListener::bind` succeeds.
+#[cfg(unix)]
+pub fn capture_bound_unix_socket(socket_path: &Path) -> Option<BoundUnixSocket> {
+  use std::os::unix::fs::{FileTypeExt, MetadataExt};
+  let meta = std::fs::symlink_metadata(socket_path).ok()?;
+  if !meta.file_type().is_socket() {
+    return None;
+  }
+  Some(BoundUnixSocket {
+    path: socket_path.to_path_buf(),
+    dev: meta.dev(),
+    ino: meta.ino(),
+  })
+}
+
+/// Remove the bound Unix socket file exactly once, and ONLY if its `(st_dev, st_ino)` still
+/// matches the socket created by this server instance.
+#[cfg(unix)]
+pub fn cleanup_bound_unix_socket(slot: &std::sync::Mutex<Option<BoundUnixSocket>>) {
+  use std::os::unix::fs::{FileTypeExt, MetadataExt};
+  let Some(bound) = slot.lock().ok().and_then(|mut g| g.take()) else {
+    return;
+  };
+  if let Ok(meta) = std::fs::symlink_metadata(&bound.path)
+    && meta.file_type().is_socket()
+    && meta.dev() == bound.dev
+    && meta.ino() == bound.ino
+  {
+    let _ = std::fs::remove_file(&bound.path);
   }
 }
 

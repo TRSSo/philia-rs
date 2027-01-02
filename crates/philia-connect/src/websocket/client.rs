@@ -24,6 +24,8 @@ use crate::protocol::{
   timeout_error,
 };
 
+use crate::socket::framing::MAX_HANDSHAKE_FRAME_BYTES;
+
 pub(crate) async fn perform_ws_handshake<S>(
   ws: &mut WebSocketStream<S>,
   local_meta: &MetaInfo,
@@ -42,8 +44,28 @@ where
   let remote_meta_bytes = tokio::time::timeout(timeout, async {
     while let Some(msg_res) = ws.next().await {
       match msg_res {
-        Ok(Message::Binary(bytes)) => return Ok::<Vec<u8>, PhiliaError>(bytes.to_vec()),
+        Ok(Message::Binary(bytes)) => {
+          if bytes.len() > MAX_HANDSHAKE_FRAME_BYTES {
+            return Err(PhiliaError::new(
+              "FrameTooLarge",
+              format!(
+                "WS handshake message {} bytes exceeds limit {MAX_HANDSHAKE_FRAME_BYTES}",
+                bytes.len()
+              ),
+            ));
+          }
+          return Ok::<Vec<u8>, PhiliaError>(bytes.to_vec());
+        }
         Ok(Message::Text(text)) => {
+          if text.len() > MAX_HANDSHAKE_FRAME_BYTES {
+            return Err(PhiliaError::new(
+              "FrameTooLarge",
+              format!(
+                "WS handshake message {} bytes exceeds limit {MAX_HANDSHAKE_FRAME_BYTES}",
+                text.len()
+              ),
+            ));
+          }
           return Ok::<Vec<u8>, PhiliaError>(text.as_bytes().to_vec());
         }
         Ok(Message::Ping(payload)) => {

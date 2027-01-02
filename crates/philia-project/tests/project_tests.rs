@@ -897,3 +897,66 @@ fn test_cross_platform_socket_shorthand_manifest_compat_and_ansi_stripping() {
 
   let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn atomic_config_write_and_contained_dir_removal_guards() {
+  use philia_project::{remove_contained_dir, write_validated_project_yaml};
+
+  let base = std::env::temp_dir().join(format!(
+    "philia-rs-host-sec-{}-{}",
+    std::process::id(),
+    std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .unwrap()
+      .as_nanos()
+  ));
+  let parent = base.join("projects");
+  let child = parent.join("app-one");
+  let outside = base.join("outside");
+  std::fs::create_dir_all(&child).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+
+  let yaml = "philia:\n  name: Philia\n  type: WebSocket\n  role: Client\n  path:\n    - ws://127.0.0.1:8080\n";
+  let written = write_validated_project_yaml(&child, yaml).unwrap();
+  assert_eq!(std::fs::read_to_string(&written).unwrap(), yaml);
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&written).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "expected 0600 mode on written config.yml");
+  }
+  let entries: Vec<_> = std::fs::read_dir(&child)
+    .unwrap()
+    .filter_map(|e| e.ok())
+    .map(|e| e.file_name().to_string_lossy().into_owned())
+    .collect();
+  assert!(
+    entries.iter().all(|n| !n.contains(".tmp-")),
+    "unexpected leftover temp file: {entries:?}"
+  );
+
+  // Parent escape must be refused
+  assert!(remove_contained_dir(&parent, &outside).is_err());
+  assert!(outside.exists());
+
+  // Removing parent itself must be refused
+  assert!(remove_contained_dir(&parent, &parent).is_err());
+  assert!(parent.exists());
+
+  // Symlink target must be refused
+  #[cfg(unix)]
+  {
+    let link = parent.join("sym-escape");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    assert!(remove_contained_dir(&parent, &link).is_err());
+    assert!(outside.exists());
+    assert!(link.symlink_metadata().is_ok());
+    std::fs::remove_file(&link).unwrap();
+  }
+
+  // Legitimate direct child directory is removed cleanly
+  remove_contained_dir(&parent, &child).unwrap();
+  assert!(!child.exists());
+
+  let _ = std::fs::remove_dir_all(&base);
+}
