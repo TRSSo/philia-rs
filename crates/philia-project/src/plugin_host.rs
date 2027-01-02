@@ -1439,6 +1439,113 @@ pub fn create_plugin_project_instance(
   )
 }
 
+fn write_file_atomic(target: &Path, content: &[u8]) -> Result<()> {
+  use std::io::Write;
+  use std::time::{SystemTime, UNIX_EPOCH};
+
+  let parent = target.parent().unwrap_or_else(|| Path::new("."));
+  std::fs::create_dir_all(parent)
+    .map_err(|e| PhiliaError::msg(format!("failed to create dir {}: {e}", parent.display())))?;
+  let nanos = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map(|d| d.as_nanos())
+    .unwrap_or(0);
+  let file_name = target
+    .file_name()
+    .and_then(|n| n.to_str())
+    .unwrap_or("config.yml");
+  let tmp_path = parent.join(format!(".{file_name}.tmp-{}-{nanos}", std::process::id()));
+
+  let mut opts = std::fs::OpenOptions::new();
+  opts.write(true).create_new(true);
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::OpenOptionsExt;
+    opts.mode(0o600);
+  }
+  let mut file = opts
+    .open(&tmp_path)
+    .map_err(|e| PhiliaError::msg(format!("failed to create temp {}: {e}", tmp_path.display())))?;
+  if let Err(err) = file.write_all(content).and_then(|()| file.sync_all()) {
+    drop(file);
+    let _ = std::fs::remove_file(&tmp_path);
+    return Err(PhiliaError::msg(format!(
+      "failed to write temp {}: {err}",
+      tmp_path.display()
+    )));
+  }
+  drop(file);
+
+  match std::fs::rename(&tmp_path, target) {
+    Ok(()) => Ok(()),
+    Err(rename_err) => {
+      #[cfg(windows)]
+      {
+        if target.exists() {
+          let backup = parent.join(format!(".{file_name}.bak-{}-{nanos}", std::process::id()));
+          if std::fs::rename(target, &backup).is_ok() {
+            if std::fs::rename(&tmp_path, target).is_ok() {
+              let _ = std::fs::remove_file(&backup);
+              return Ok(());
+            }
+            let _ = std::fs::rename(&backup, target);
+          }
+        }
+      }
+      let _ = std::fs::remove_file(&tmp_path);
+      Err(PhiliaError::msg(format!(
+        "failed to atomically replace {}: {rename_err}",
+        target.display()
+      )))
+    }
+  }
+}
+
+/// Safely remove `target_dir` only if it is a real (non-symlink) directory strictly contained
+/// as a direct child of `parent_dir`.
+pub fn remove_contained_dir(parent_dir: &Path, target_dir: &Path) -> Result<()> {
+  let meta = match std::fs::symlink_metadata(target_dir) {
+    Ok(m) => m,
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+    Err(e) => {
+      return Err(PhiliaError::msg(format!(
+        "failed to stat directory {}: {e}",
+        target_dir.display()
+      )));
+    }
+  };
+  if meta.file_type().is_symlink() || !meta.is_dir() {
+    return Err(PhiliaError::msg(format!(
+      "refusing to delete non-directory or symlink: {}",
+      target_dir.display()
+    )));
+  }
+  let canon_parent = std::fs::canonicalize(parent_dir).map_err(|e| {
+    PhiliaError::msg(format!(
+      "failed to canonicalize parent directory {}: {e}",
+      parent_dir.display()
+    ))
+  })?;
+  let canon_target = std::fs::canonicalize(target_dir).map_err(|e| {
+    PhiliaError::msg(format!(
+      "failed to canonicalize target directory {}: {e}",
+      target_dir.display()
+    ))
+  })?;
+  if canon_target == canon_parent || canon_target.parent() != Some(canon_parent.as_path()) {
+    return Err(PhiliaError::msg(format!(
+      "refusing to delete directory outside parent root: {}",
+      target_dir.display()
+    )));
+  }
+  std::fs::remove_dir_all(&canon_target).map_err(|e| {
+    PhiliaError::msg(format!(
+      "failed to remove directory {}: {e}",
+      target_dir.display()
+    ))
+  })
+}
+
 /// Validate and save raw YAML edits into `<project_dir>/config.yml`, ensuring the YAML parses
 /// and contains a valid `philia` RPC configuration section.
 pub fn write_validated_project_yaml(project_dir: &Path, raw_yaml: &str) -> Result<PathBuf> {
@@ -1462,41 +1569,95 @@ pub fn write_validated_project_yaml(project_dir: &Path, raw_yaml: &str) -> Resul
 
   let target =
     resolve_project_config_file(project_dir).unwrap_or_else(|| project_dir.join("config.yml"));
-  std::fs::write(&target, raw_yaml)
-    .map_err(|e| PhiliaError::msg(format!("failed to write {}: {e}", target.display())))?;
+  write_file_atomic(&target, raw_yaml.as_bytes())?;
   Ok(target)
 }
 
 /// Delete a project instance directory under `Project/{Impl|App}/<name>`.
 pub fn remove_project_instance(project_dir: &Path) -> Result<()> {
-  if !project_dir.exists() {
+  let meta = std::fs::symlink_metadata(project_dir).map_err(|e| {
+    if e.kind() == std::io::ErrorKind::NotFound {
+      PhiliaError::msg(format!(
+        "project directory does not exist: {}",
+        project_dir.display()
+      ))
+    } else {
+      PhiliaError::msg(format!(
+        "failed to stat project directory {}: {e}",
+        project_dir.display()
+      ))
+    }
+  })?;
+  if meta.file_type().is_symlink() || !meta.is_dir() {
     return Err(PhiliaError::msg(format!(
-      "project directory does not exist: {}",
+      "refusing to delete non-directory or symlink project path: {}",
       project_dir.display()
     )));
   }
-  std::fs::remove_dir_all(project_dir).map_err(|e| {
+  let parent = project_dir.parent().ok_or_else(|| {
     PhiliaError::msg(format!(
-      "failed to remove project directory {}: {e}",
+      "refusing to delete root directory: {}",
       project_dir.display()
     ))
-  })
+  })?;
+  let kind_name = parent
+    .file_name()
+    .and_then(|n| n.to_str())
+    .unwrap_or_default();
+  let project_root_name = parent
+    .parent()
+    .and_then(|p| p.file_name())
+    .and_then(|n| n.to_str())
+    .unwrap_or_default();
+  if !(kind_name.eq_ignore_ascii_case("Impl") || kind_name.eq_ignore_ascii_case("App"))
+    || !project_root_name.eq_ignore_ascii_case("Project")
+  {
+    return Err(PhiliaError::msg(format!(
+      "refusing to delete directory outside Project/{{Impl|App}}: {}",
+      project_dir.display()
+    )));
+  }
+  remove_contained_dir(parent, project_dir)
 }
 
 /// Delete a workspace plugin directory under `plugin/<name>` or `plugins/<name>`.
 pub fn remove_workspace_plugin(plugin: &DiscoveredPlugin) -> Result<()> {
-  if !plugin.dir.exists() {
+  let meta = std::fs::symlink_metadata(&plugin.dir).map_err(|e| {
+    if e.kind() == std::io::ErrorKind::NotFound {
+      PhiliaError::msg(format!(
+        "plugin directory does not exist: {}",
+        plugin.dir.display()
+      ))
+    } else {
+      PhiliaError::msg(format!(
+        "failed to stat plugin directory {}: {e}",
+        plugin.dir.display()
+      ))
+    }
+  })?;
+  if meta.file_type().is_symlink() || !meta.is_dir() {
     return Err(PhiliaError::msg(format!(
-      "plugin directory does not exist: {}",
+      "refusing to delete non-directory or symlink plugin path: {}",
       plugin.dir.display()
     )));
   }
-  std::fs::remove_dir_all(&plugin.dir).map_err(|e| {
+  let parent = plugin.dir.parent().ok_or_else(|| {
     PhiliaError::msg(format!(
-      "failed to remove plugin directory {}: {e}",
+      "refusing to delete root plugin directory: {}",
       plugin.dir.display()
     ))
-  })
+  })?;
+  let parent_name = parent
+    .file_name()
+    .and_then(|n| n.to_str())
+    .unwrap_or_default();
+  if !(parent_name.eq_ignore_ascii_case("plugin") || parent_name.eq_ignore_ascii_case("plugins")) {
+    return Err(PhiliaError::msg(format!(
+      "refusing to delete directory outside plugin(s) root: {}",
+      plugin.dir.display()
+    )));
+  }
+  remove_contained_dir(parent, &plugin.dir)
 }
 
 /// Strip ANSI CSI / OSC terminal escape sequences from child process log lines.

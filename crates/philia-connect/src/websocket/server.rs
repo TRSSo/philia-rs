@@ -7,15 +7,20 @@ use philia_util::{PhiliaError, Result};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::accept_hdr_async;
+use tokio_tungstenite::accept_hdr_async_with_config;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::{StatusCode, header};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tracing::{debug, info, warn};
 
 use crate::client::RpcSession;
 use crate::handle::HandleMap;
 use crate::protocol::{ConnectOptions, MetaInfo, constant_time_eq, redact_query_token};
+use crate::socket::framing::MAX_FRAME_BYTES;
 use crate::websocket::client::{perform_ws_handshake, spawn_ws_io};
+
+pub const DEFAULT_MAX_HANDSHAKING: usize = 64;
+const MAX_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 fn extract_ws_token(req: &Request) -> Option<String> {
   if let Some(auth) = req
@@ -53,8 +58,28 @@ fn unauthorized_ws_response() -> ErrorResponse {
 
 struct WsServerState {
   next_conn_id: u64,
-  handshaking: HashMap<u64, JoinHandle<()>>,
+  handshaking: HashMap<u64, Option<JoinHandle<()>>>,
   clients: HashMap<u64, (Arc<RpcSession>, JoinHandle<()>)>,
+}
+
+fn try_reserve_ws_handshake(
+  state: &Mutex<WsServerState>,
+  limit: Option<usize>,
+  max_handshaking: usize,
+) -> Option<u64> {
+  let mut st = state.lock().expect("ws server state poisoned");
+  if st.handshaking.len() >= max_handshaking {
+    return None;
+  }
+  if let Some(max) = limit
+    && st.clients.len().saturating_add(st.handshaking.len()) >= max
+  {
+    return None;
+  }
+  let id = st.next_conn_id;
+  st.next_conn_id += 1;
+  st.handshaking.insert(id, None);
+  Some(id)
 }
 
 /// WebSocket RPC server supporting bidirectional RPC, connection limit, and clean shutdown.
@@ -62,6 +87,7 @@ pub struct WsServer {
   handle: Arc<HandleMap>,
   opts: ConnectOptions,
   limit: Option<usize>,
+  max_handshaking: usize,
   state: Arc<Mutex<WsServerState>>,
   shutdown: Arc<Notify>,
   accept_task: Mutex<Option<JoinHandle<()>>>,
@@ -81,6 +107,7 @@ impl WsServer {
       handle: Arc::new(handle),
       opts,
       limit,
+      max_handshaking: DEFAULT_MAX_HANDSHAKING,
       state: Arc::new(Mutex::new(WsServerState {
         next_conn_id: 1,
         handshaking: HashMap::new(),
@@ -91,6 +118,15 @@ impl WsServer {
       local_addr: Mutex::new(None),
       active_count: Arc::new(AtomicU64::new(0)),
     }
+  }
+
+  pub fn with_max_handshaking(mut self, max_handshaking: usize) -> Self {
+    self.max_handshaking = max_handshaking.max(1);
+    self
+  }
+
+  pub fn max_handshaking(&self) -> usize {
+    self.max_handshaking
   }
 
   pub fn from_defaults(handle: HandleMap) -> Self {
@@ -111,6 +147,15 @@ impl WsServer {
       .lock()
       .expect("ws server state poisoned")
       .clients
+      .len()
+  }
+
+  pub fn handshaking_count(&self) -> usize {
+    self
+      .state
+      .lock()
+      .expect("ws server state poisoned")
+      .handshaking
       .len()
   }
 
@@ -139,6 +184,7 @@ impl WsServer {
     let handle = Arc::clone(&self.handle);
     let opts = self.opts.clone();
     let limit = self.limit;
+    let max_handshaking = self.max_handshaking;
     let shutdown = Arc::clone(&self.shutdown);
     let active_count = Arc::clone(&self.active_count);
 
@@ -155,19 +201,10 @@ impl WsServer {
                     }
                 };
                 let _ = stream.set_nodelay(true);
-                if let Some(max) = limit
-                    && active_count.load(Ordering::SeqCst) as usize >= max
-                {
-                    warn!(%peer, max, "WS connection limit reached, dropping peer");
+                let Some(conn_id) = try_reserve_ws_handshake(&state, limit, max_handshaking) else {
+                    warn!(%peer, ?limit, max_handshaking, "WS handshake/connection limit reached, dropping peer");
                     drop(stream);
                     continue;
-                }
-
-                let conn_id = {
-                    let mut st = state.lock().expect("ws server state poisoned");
-                    let id = st.next_conn_id;
-                    st.next_conn_id += 1;
-                    id
                 };
 
                 let state_c = Arc::clone(&state);
@@ -177,22 +214,29 @@ impl WsServer {
 
                 let hs_task = tokio::spawn(async move {
                     let expected_token = opts_c.access_token.clone();
+                    let ws_config = WebSocketConfig::default()
+                        .max_message_size(Some(MAX_FRAME_BYTES))
+                        .max_frame_size(Some(MAX_WS_FRAME_BYTES));
                     #[allow(clippy::result_large_err)]
-                    let ws_res = accept_hdr_async(stream, move |req: &Request, resp: Response| {
-                        let safe_uri = redact_query_token(&req.uri().to_string());
-                        if let Some(expected) = expected_token.as_deref().filter(|s| !s.is_empty()) {
-                            let provided = extract_ws_token(req);
-                            if !provided
-                                .as_deref()
-                                .is_some_and(|tok| constant_time_eq(tok, expected))
-                            {
-                                debug!(%peer, uri = %safe_uri, "WS upgrade rejected: unauthorized");
-                                return Err(unauthorized_ws_response());
+                    let ws_res = accept_hdr_async_with_config(
+                        stream,
+                        move |req: &Request, resp: Response| {
+                            let safe_uri = redact_query_token(&req.uri().to_string());
+                            if let Some(expected) = expected_token.as_deref().filter(|s| !s.is_empty()) {
+                                let provided = extract_ws_token(req);
+                                if !provided
+                                    .as_deref()
+                                    .is_some_and(|tok| constant_time_eq(tok, expected))
+                                {
+                                    debug!(%peer, uri = %safe_uri, "WS upgrade rejected: unauthorized");
+                                    return Err(unauthorized_ws_response());
+                                }
                             }
-                        }
-                        debug!(%peer, uri = %safe_uri, "WS upgrade accepted");
-                        Ok(resp)
-                    })
+                            debug!(%peer, uri = %safe_uri, "WS upgrade accepted");
+                            Ok(resp)
+                        },
+                        Some(ws_config),
+                    )
                     .await;
                     let mut ws = match ws_res {
                         Ok(ws) => ws,
@@ -267,7 +311,13 @@ impl WsServer {
                         cb();
                     }
                 });
-                state.lock().expect("ws server state poisoned").handshaking.insert(conn_id, hs_task);
+                let mut st = state.lock().expect("ws server state poisoned");
+                if let Some(slot) = st.handshaking.get_mut(&conn_id) {
+                    *slot = Some(hs_task);
+                } else {
+                    drop(st);
+                    hs_task.abort();
+                }
             }
         }
       }
@@ -289,7 +339,7 @@ impl WsServer {
     }
     let (handshaking, clients) = {
       let mut st = self.state.lock().expect("ws server state poisoned");
-      let hs: Vec<JoinHandle<()>> = st.handshaking.drain().map(|(_, h)| h).collect();
+      let hs: Vec<JoinHandle<()>> = st.handshaking.drain().filter_map(|(_, h)| h).collect();
       let cl: Vec<(Arc<RpcSession>, JoinHandle<()>)> =
         st.clients.drain().map(|(_, pair)| pair).collect();
       (hs, cl)

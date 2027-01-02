@@ -1684,3 +1684,218 @@ async fn http_sse_events_publish_and_resync() {
 
   srv.stop().await;
 }
+
+#[test]
+fn frame_decoder_enforces_handshake_and_post_handshake_budgets() {
+  use philia_connect::socket::framing::{MAX_FRAME_BYTES, MAX_HANDSHAKE_FRAME_BYTES};
+
+  let mut hs = FrameDecoder::with_max_frame_bytes(MAX_HANDSHAKE_FRAME_BYTES);
+  let oversized = (MAX_HANDSHAKE_FRAME_BYTES as u32 + 1).to_be_bytes();
+  hs.try_push(&oversized).unwrap();
+  assert!(hs.try_next_frame().is_err());
+
+  let mut hs_cont = FrameDecoder::with_max_frame_bytes(MAX_HANDSHAKE_FRAME_BYTES);
+  hs_cont.try_push(&u32::MAX.to_be_bytes()).unwrap();
+  assert!(hs_cont.try_next_frame().is_err());
+
+  let mut hs_buf = FrameDecoder::with_max_frame_bytes(1024);
+  assert!(hs_buf.try_push(&vec![0u8; 1029]).is_err());
+
+  let mut post = FrameDecoder::with_max_frame_bytes(MAX_FRAME_BYTES);
+  post
+    .try_push(&(MAX_FRAME_BYTES as u32 + 1).to_be_bytes())
+    .unwrap();
+  assert!(post.try_next_frame().is_err());
+}
+
+#[tokio::test]
+async fn socket_server_enforces_max_handshaking_and_rejects_oversized_handshake() {
+  let handle = HandleMap::new();
+  handle.set("ping", |_params, _ctx| async { Ok(json!("pong")) });
+
+  let server = SocketServer::new(
+    handle,
+    ConnectOptions::default().with_timeout(TimeoutConfig {
+      send: Duration::from_millis(400),
+      wait: Duration::from_secs(1),
+      idle: Duration::from_secs(5),
+      retry: 1,
+    }),
+    None,
+  )
+  .with_max_handshaking(2);
+  server.listen("tcp://127.0.0.1:0").await.unwrap();
+  let port = server.local_addr().unwrap().port();
+  let addr = format!("127.0.0.1:{port}");
+
+  // Oversized 4-byte length prefix rejected immediately during handshake
+  let mut bad = TcpStream::connect(&addr).await.unwrap();
+  let hdr = (64u32 * 1024 + 1).to_be_bytes();
+  bad.write_all(&hdr).await.unwrap();
+  let mut buf = [0u8; 64];
+  let closed = tokio::time::timeout(Duration::from_secs(1), async {
+    loop {
+      let n = bad.read(&mut buf).await.unwrap_or(0);
+      if n == 0 {
+        break true;
+      }
+    }
+  })
+  .await
+  .unwrap_or(false);
+  assert!(
+    closed,
+    "expected oversized handshake connection to be closed"
+  );
+
+  // Burst of idle TCP connections capped by max_handshaking=2
+  let mut idle = Vec::new();
+  for _ in 0..8 {
+    if let Ok(s) = TcpStream::connect(&addr).await {
+      idle.push(s);
+    }
+  }
+  tokio::time::sleep(Duration::from_millis(80)).await;
+  assert!(
+    server.handshaking_count() <= 2,
+    "handshaking_count {} exceeded max_handshaking 2",
+    server.handshaking_count()
+  );
+
+  drop(idle);
+  tokio::time::sleep(Duration::from_millis(100)).await;
+
+  let client = SocketClient::from_defaults(HandleMap::new());
+  client.connect(&format!("tcp://{addr}")).await.unwrap();
+  assert_eq!(client.request_raw("ping", json!({})).await.unwrap(), "pong");
+  client.close().await;
+  server.close().await;
+}
+
+#[tokio::test]
+async fn ws_server_enforces_max_handshaking_and_pre_handshake_limit() {
+  use futures_util::{SinkExt, StreamExt};
+  use tokio_tungstenite::tungstenite::Message;
+
+  let handle = HandleMap::new();
+  handle.set("ping", |_params, _ctx| async { Ok(json!("pong")) });
+
+  let server = WsServer::new(handle, ConnectOptions::default().with_compress(true), None)
+    .with_max_handshaking(2);
+  let bound = server.listen("127.0.0.1:0").await.unwrap();
+  let url = format!("ws://{bound}");
+
+  // Oversized pre-handshake message rejected
+  let (mut raw, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+  let _ = raw
+    .send(Message::Binary(vec![0x42u8; 64 * 1024 + 1].into()))
+    .await;
+  let mut closed = false;
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+  while tokio::time::Instant::now() < deadline {
+    match tokio::time::timeout(Duration::from_millis(200), raw.next()).await {
+      Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => {
+        closed = true;
+        break;
+      }
+      _ => {}
+    }
+  }
+  assert!(closed, "expected oversized WS handshake to close");
+
+  let mut idle = Vec::new();
+  for _ in 0..6 {
+    if let Ok((ws, _)) = tokio_tungstenite::connect_async(&url).await {
+      idle.push(ws);
+    }
+  }
+  tokio::time::sleep(Duration::from_millis(80)).await;
+  assert!(
+    server.handshaking_count() <= 2,
+    "WS handshaking_count {} exceeded max_handshaking 2",
+    server.handshaking_count()
+  );
+  drop(idle);
+  tokio::time::sleep(Duration::from_millis(100)).await;
+
+  let good = WsClient::from_defaults(HandleMap::new());
+  good.connect(&url).await.unwrap();
+  assert_eq!(good.request_raw("ping", json!({})).await.unwrap(), "pong");
+  good.close().await;
+  server.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_liveness_probe_and_inode_ownership_guard() {
+  use std::os::unix::fs::MetadataExt;
+
+  let dir = std::env::temp_dir().join(format!(
+    "philia-rs-uds-guard-{}-{}",
+    std::process::id(),
+    std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .unwrap()
+      .as_nanos()
+  ));
+  std::fs::create_dir_all(&dir).unwrap();
+  let sock_path = dir.join("test.sock");
+  let uri = format!("unix://{}", sock_path.display());
+
+  let h_a = HandleMap::new();
+  h_a.set("who", |_p, _c| async { Ok(json!("A")) });
+  let server_a = SocketServer::new(h_a, ConnectOptions::default(), None);
+  server_a.listen(&uri).await.unwrap();
+
+  // Live listener must refuse duplicate bind with AddrInUse without unlinking A
+  let dup = SocketServer::from_defaults(HandleMap::new());
+  let err = dup.listen(&uri).await.unwrap_err();
+  assert!(
+    err.message.contains("AddrInUse") || err.message.contains("already in use"),
+    "unexpected error: {err}"
+  );
+
+  let client_a = SocketClient::from_defaults(HandleMap::new());
+  client_a.connect(&uri).await.unwrap();
+  assert_eq!(client_a.request_raw("who", json!({})).await.unwrap(), "A");
+  client_a.close().await;
+
+  // Replace socket path with Server B (new inode) while Server A is still alive
+  std::fs::remove_file(&sock_path).unwrap();
+  let h_b = HandleMap::new();
+  h_b.set("who", |_p, _c| async { Ok(json!("B")) });
+  let server_b = SocketServer::new(h_b, ConnectOptions::default(), None);
+  server_b.listen(&uri).await.unwrap();
+  let meta_b = std::fs::symlink_metadata(&sock_path).unwrap();
+
+  // Closing Server A MUST leave Server B's socket intact and connectable
+  server_a.close().await;
+  let meta_after = std::fs::symlink_metadata(&sock_path).unwrap();
+  assert_eq!(meta_after.dev(), meta_b.dev());
+  assert_eq!(meta_after.ino(), meta_b.ino());
+
+  let client_b = SocketClient::from_defaults(HandleMap::new());
+  client_b.connect(&uri).await.unwrap();
+  assert_eq!(client_b.request_raw("who", json!({})).await.unwrap(), "B");
+  client_b.close().await;
+  server_b.close().await;
+
+  // Stale socket file (no listener) must be unlinked and replaced cleanly
+  let stale_path = dir.join("stale.sock");
+  {
+    let _dead = std::os::unix::net::UnixListener::bind(&stale_path).unwrap();
+  }
+  assert!(stale_path.exists());
+  let stale_uri = format!("unix://{}", stale_path.display());
+  let h_c = HandleMap::new();
+  h_c.set("who", |_p, _c| async { Ok(json!("C")) });
+  let server_c = SocketServer::new(h_c, ConnectOptions::default(), None);
+  server_c.listen(&stale_uri).await.unwrap();
+  let client_c = SocketClient::from_defaults(HandleMap::new());
+  client_c.connect(&stale_uri).await.unwrap();
+  assert_eq!(client_c.request_raw("who", json!({})).await.unwrap(), "C");
+  client_c.close().await;
+  server_c.close().await;
+
+  let _ = std::fs::remove_dir_all(&dir);
+}

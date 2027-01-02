@@ -16,14 +16,37 @@ use crate::handle::HandleMap;
 use crate::protocol::{ConnectOptions, MetaInfo};
 use crate::socket::address::parse_tcp_address;
 use crate::socket::client::{perform_socket_handshake, spawn_socket_io};
-use crate::socket::framing::FrameDecoder;
+use crate::socket::framing::{FrameDecoder, MAX_HANDSHAKE_FRAME_BYTES};
+
+pub const DEFAULT_MAX_HANDSHAKING: usize = 64;
 
 struct ServerState {
   next_conn_id: u64,
-  handshaking: HashMap<u64, JoinHandle<()>>,
+  handshaking: HashMap<u64, Option<JoinHandle<()>>>,
   clients: HashMap<u64, (Arc<RpcSession>, JoinHandle<()>)>,
 }
 
+fn try_reserve_handshake(
+  state: &Mutex<ServerState>,
+  limit: Option<usize>,
+  max_handshaking: usize,
+) -> Option<u64> {
+  let mut st = state.lock().expect("server state poisoned");
+  if st.handshaking.len() >= max_handshaking {
+    return None;
+  }
+  if let Some(max) = limit
+    && st.clients.len().saturating_add(st.handshaking.len()) >= max
+  {
+    return None;
+  }
+  let id = st.next_conn_id;
+  st.next_conn_id += 1;
+  st.handshaking.insert(id, None);
+  Some(id)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn accept_stream_session<R, W>(
   reader: R,
   writer: W,
@@ -31,16 +54,15 @@ fn accept_stream_session<R, W>(
   handle: &Arc<HandleMap>,
   opts: &ConnectOptions,
   limit: Option<usize>,
+  max_handshaking: usize,
   active_count: &Arc<AtomicU64>,
-) where
+) -> bool
+where
   R: AsyncRead + Unpin + Send + 'static,
   W: AsyncWrite + Unpin + Send + 'static,
 {
-  let conn_id = {
-    let mut st = state.lock().expect("server state poisoned");
-    let id = st.next_conn_id;
-    st.next_conn_id += 1;
-    id
+  let Some(conn_id) = try_reserve_handshake(state, limit, max_handshaking) else {
+    return false;
   };
 
   let state_c = Arc::clone(state);
@@ -50,7 +72,7 @@ fn accept_stream_session<R, W>(
   let hs_task = tokio::spawn(async move {
     let mut reader = reader;
     let mut writer = writer;
-    let mut decoder = FrameDecoder::new();
+    let mut decoder = FrameDecoder::with_max_frame_bytes(MAX_HANDSHAKE_FRAME_BYTES);
     let hs = perform_socket_handshake(
       &mut reader,
       &mut writer,
@@ -135,11 +157,14 @@ fn accept_stream_session<R, W>(
     }
   });
 
-  state
-    .lock()
-    .expect("server state poisoned")
-    .handshaking
-    .insert(conn_id, hs_task);
+  let mut st = state.lock().expect("server state poisoned");
+  if let Some(slot) = st.handshaking.get_mut(&conn_id) {
+    *slot = Some(hs_task);
+  } else {
+    drop(st);
+    hs_task.abort();
+  }
+  true
 }
 
 /// Socket RPC server supporting TCP IPv4/IPv6, Unix Domain Sockets (abstract on Linux),
@@ -148,12 +173,13 @@ pub struct SocketServer {
   handle: Arc<HandleMap>,
   opts: ConnectOptions,
   limit: Option<usize>,
+  max_handshaking: usize,
   state: Arc<Mutex<ServerState>>,
   shutdown: Arc<Notify>,
   accept_task: Mutex<Option<JoinHandle<()>>>,
   local_addr: Mutex<Option<SocketAddr>>,
   #[cfg(unix)]
-  cleanup_socket_path: Mutex<Option<std::path::PathBuf>>,
+  bound_unix_socket: Arc<Mutex<Option<crate::socket::address::BoundUnixSocket>>>,
   active_count: Arc<AtomicU64>,
 }
 
@@ -169,6 +195,7 @@ impl SocketServer {
       handle: Arc::new(handle),
       opts,
       limit,
+      max_handshaking: DEFAULT_MAX_HANDSHAKING,
       state: Arc::new(Mutex::new(ServerState {
         next_conn_id: 1,
         handshaking: HashMap::new(),
@@ -178,9 +205,18 @@ impl SocketServer {
       accept_task: Mutex::new(None),
       local_addr: Mutex::new(None),
       #[cfg(unix)]
-      cleanup_socket_path: Mutex::new(None),
+      bound_unix_socket: Arc::new(Mutex::new(None)),
       active_count: Arc::new(AtomicU64::new(0)),
     }
+  }
+
+  pub fn with_max_handshaking(mut self, max_handshaking: usize) -> Self {
+    self.max_handshaking = max_handshaking.max(1);
+    self
+  }
+
+  pub fn max_handshaking(&self) -> usize {
+    self.max_handshaking
   }
 
   pub fn from_defaults(handle: HandleMap) -> Self {
@@ -245,6 +281,7 @@ impl SocketServer {
       let handle = Arc::clone(&self.handle);
       let opts = self.opts.clone();
       let limit = self.limit;
+      let max_handshaking = self.max_handshaking;
       let shutdown = Arc::clone(&self.shutdown);
       let active_count = Arc::clone(&self.active_count);
 
@@ -261,23 +298,19 @@ impl SocketServer {
                       }
                   };
                   let _ = stream.set_nodelay(true);
-                  if let Some(max) = limit
-                      && active_count.load(Ordering::SeqCst) as usize >= max
-                  {
-                      warn!(%peer, max, "connection limit reached, dropping peer");
-                      drop(stream);
-                      continue;
-                  }
                   let (reader, writer) = stream.into_split();
-                  accept_stream_session(
+                  if !accept_stream_session(
                       reader,
                       writer,
                       &state,
                       &handle,
                       &opts,
                       limit,
+                      max_handshaking,
                       &active_count,
-                  );
+                  ) {
+                      warn!(%peer, ?limit, max_handshaking, "socket handshake/connection limit reached, dropping peer");
+                  }
               }
           }
         }
@@ -301,7 +334,7 @@ impl SocketServer {
           if let Some(parent) = bind_path.parent() {
             let _ = std::fs::create_dir_all(parent);
           }
-          crate::socket::address::remove_stale_unix_socket(&bind_path);
+          crate::socket::address::prepare_unix_socket_bind(&bind_path).await?;
           let l = tokio::net::UnixListener::bind(&bind_path).map_err(|e| {
             PhiliaError::new(
               "BindError",
@@ -309,9 +342,10 @@ impl SocketServer {
             )
           })?;
           *self
-            .cleanup_socket_path
+            .bound_unix_socket
             .lock()
-            .expect("cleanup_socket_path poisoned") = Some(bind_path.clone());
+            .expect("bound_unix_socket poisoned") =
+            crate::socket::address::capture_bound_unix_socket(&bind_path);
           info!(path = %bind_path.display(), "unix filesystem socket server listening");
           l
         } else {
@@ -346,8 +380,10 @@ impl SocketServer {
         let handle = Arc::clone(&self.handle);
         let opts = self.opts.clone();
         let limit = self.limit;
+        let max_handshaking = self.max_handshaking;
         let shutdown = Arc::clone(&self.shutdown);
         let active_count = Arc::clone(&self.active_count);
+        let bound_slot = Arc::clone(&self.bound_unix_socket);
 
         let task = tokio::spawn(async move {
           loop {
@@ -361,27 +397,22 @@ impl SocketServer {
                             continue;
                         }
                     };
-                    if let Some(max) = limit
-                        && active_count.load(Ordering::SeqCst) as usize >= max
-                    {
-                        drop(stream);
-                        continue;
-                    }
                     let (reader, writer) = stream.into_split();
-                    accept_stream_session(
+                    let _ = accept_stream_session(
                         reader,
                         writer,
                         &state,
                         &handle,
                         &opts,
                         limit,
+                        max_handshaking,
                         &active_count,
                     );
                 }
             }
           }
           if explicit_fs {
-            crate::socket::address::remove_stale_unix_socket(&bind_path);
+            crate::socket::address::cleanup_bound_unix_socket(&bound_slot);
           }
         });
         *self.accept_task.lock().expect("accept task poisoned") = Some(task);
@@ -397,7 +428,7 @@ impl SocketServer {
         if let Some(parent) = bind_path.parent() {
           let _ = std::fs::create_dir_all(parent);
         }
-        crate::socket::address::remove_stale_unix_socket(&bind_path);
+        crate::socket::address::prepare_unix_socket_bind(&bind_path).await?;
         let listener = tokio::net::UnixListener::bind(&bind_path).map_err(|e| {
           PhiliaError::new(
             "BindError",
@@ -405,17 +436,20 @@ impl SocketServer {
           )
         })?;
         *self
-          .cleanup_socket_path
+          .bound_unix_socket
           .lock()
-          .expect("cleanup_socket_path poisoned") = Some(bind_path.clone());
+          .expect("bound_unix_socket poisoned") =
+          crate::socket::address::capture_bound_unix_socket(&bind_path);
         info!(path = %bind_path.display(), "unix socket server listening");
 
         let state = Arc::clone(&self.state);
         let handle = Arc::clone(&self.handle);
         let opts = self.opts.clone();
         let limit = self.limit;
+        let max_handshaking = self.max_handshaking;
         let shutdown = Arc::clone(&self.shutdown);
         let active_count = Arc::clone(&self.active_count);
+        let bound_slot = Arc::clone(&self.bound_unix_socket);
 
         let task = tokio::spawn(async move {
           loop {
@@ -429,26 +463,21 @@ impl SocketServer {
                             continue;
                         }
                     };
-                    if let Some(max) = limit
-                        && active_count.load(Ordering::SeqCst) as usize >= max
-                    {
-                        drop(stream);
-                        continue;
-                    }
                     let (reader, writer) = stream.into_split();
-                    accept_stream_session(
+                    let _ = accept_stream_session(
                         reader,
                         writer,
                         &state,
                         &handle,
                         &opts,
                         limit,
+                        max_handshaking,
                         &active_count,
                     );
                 }
             }
           }
-          crate::socket::address::remove_stale_unix_socket(&bind_path);
+          crate::socket::address::cleanup_bound_unix_socket(&bound_slot);
         });
         *self.accept_task.lock().expect("accept task poisoned") = Some(task);
         Ok(())
@@ -472,6 +501,7 @@ impl SocketServer {
         let handle = Arc::clone(&self.handle);
         let opts = self.opts.clone();
         let limit = self.limit;
+        let max_handshaking = self.max_handshaking;
         let shutdown = Arc::clone(&self.shutdown);
         let active_count = Arc::clone(&self.active_count);
 
@@ -492,20 +522,15 @@ impl SocketServer {
                         }
                     };
                     let connected = std::mem::replace(&mut server, next);
-                    if let Some(max) = limit
-                        && active_count.load(Ordering::SeqCst) as usize >= max
-                    {
-                        drop(connected);
-                        continue;
-                    }
                     let (reader, writer) = tokio::io::split(connected);
-                    accept_stream_session(
+                    let _ = accept_stream_session(
                         reader,
                         writer,
                         &state,
                         &handle,
                         &opts,
                         limit,
+                        max_handshaking,
                         &active_count,
                     );
                 }
@@ -537,19 +562,10 @@ impl SocketServer {
       let _ = task.await;
     }
     #[cfg(unix)]
-    {
-      let cleanup = self
-        .cleanup_socket_path
-        .lock()
-        .expect("cleanup_socket_path poisoned")
-        .take();
-      if let Some(sock_path) = cleanup {
-        crate::socket::address::remove_stale_unix_socket(&sock_path);
-      }
-    }
+    crate::socket::address::cleanup_bound_unix_socket(&self.bound_unix_socket);
     let (handshaking, clients) = {
       let mut st = self.state.lock().expect("server state poisoned");
-      let hs: Vec<JoinHandle<()>> = st.handshaking.drain().map(|(_, h)| h).collect();
+      let hs: Vec<JoinHandle<()>> = st.handshaking.drain().filter_map(|(_, h)| h).collect();
       let cl: Vec<(Arc<RpcSession>, JoinHandle<()>)> =
         st.clients.drain().map(|(_, pair)| pair).collect();
       (hs, cl)

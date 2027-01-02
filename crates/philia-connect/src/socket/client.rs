@@ -20,7 +20,9 @@ use crate::protocol::{
   timeout_error,
 };
 use crate::socket::address::parse_tcp_address;
-use crate::socket::framing::{FrameDecoder, write_framed};
+use crate::socket::framing::{
+  FrameDecoder, MAX_FRAME_BYTES, MAX_HANDSHAKE_FRAME_BYTES, write_framed,
+};
 
 pub(crate) async fn perform_socket_handshake<R, W>(
   reader: &mut R,
@@ -33,6 +35,7 @@ where
   R: AsyncRead + Unpin,
   W: AsyncWrite + Unpin,
 {
+  decoder.set_max_frame_bytes(MAX_HANDSHAKE_FRAME_BYTES);
   let hs_encoder = Encoder::default_handshake();
   let local_bytes = hs_encoder.encode(local_meta)?;
   write_framed(writer, &local_bytes)
@@ -42,7 +45,7 @@ where
   let remote_frame = tokio::time::timeout(timeout, async {
     let mut tmp = [0u8; 4096];
     loop {
-      if let Some(frame) = decoder.next_frame() {
+      if let Some(frame) = decoder.try_next_frame()? {
         return Ok::<Vec<u8>, PhiliaError>(frame);
       }
       let n = reader.read(&mut tmp).await.map_err(|e| {
@@ -53,7 +56,7 @@ where
           "Connection closed during metadata handshake",
         ));
       }
-      decoder.push(&tmp[..n]);
+      decoder.try_push(&tmp[..n])?;
     }
   })
   .await
@@ -70,6 +73,7 @@ where
     &local_meta.encoders_config(),
     &remote_meta.encoders_config(),
   )?;
+  decoder.set_max_frame_bytes(MAX_FRAME_BYTES);
   Ok((remote_meta, encoder))
 }
 
@@ -88,14 +92,27 @@ where
   session.start_heartbeat();
   tokio::spawn(async move {
     // Drain any trailing RPC frames that arrived in the same read as handshake metadata.
-    while let Some(frame_bytes) = decoder.next_frame() {
-      if let Err(err) = session.on_raw_bytes(&frame_bytes) {
-        debug!(%err, "failed to process buffered post-handshake frame");
-        session.close();
-        if let Some(cb) = on_close {
-          cb();
+    loop {
+      match decoder.try_next_frame() {
+        Ok(Some(frame_bytes)) => {
+          if let Err(err) = session.on_raw_bytes(&frame_bytes) {
+            debug!(%err, "failed to process buffered post-handshake frame");
+            session.close();
+            if let Some(cb) = on_close {
+              cb();
+            }
+            return;
+          }
         }
-        return;
+        Ok(None) => break,
+        Err(err) => {
+          debug!(%err, "buffered post-handshake frame violated byte budget");
+          session.close();
+          if let Some(cb) = on_close {
+            cb();
+          }
+          return;
+        }
       }
     }
 
@@ -118,13 +135,32 @@ where
           break;
         }
         Ok(n) => {
-          decoder.push(&tmp[..n]);
+          if let Err(err) = decoder.try_push(&tmp[..n]) {
+            debug!(%err, "socket frame buffer exceeded limit");
+            break;
+          }
           let mut failed = false;
-          while let Some(frame_bytes) = decoder.next_frame() {
-            if let Err(err) = session.on_raw_bytes(&frame_bytes) {
-              debug!(%err, "socket decode/dispatch error");
-              failed = true;
-              break;
+          loop {
+            match decoder.try_next_frame() {
+              Ok(Some(frame_bytes)) => {
+                if let Err(err) = session.on_raw_bytes(&frame_bytes) {
+                  debug!(%err, "socket decode/dispatch error");
+                  failed = true;
+                  break;
+                }
+              }
+              Ok(None) => {
+                if let Err(err) = decoder.check_buffered_budget() {
+                  debug!(%err, "trailing socket buffer exceeded limit");
+                  failed = true;
+                }
+                break;
+              }
+              Err(err) => {
+                debug!(%err, "socket frame exceeded limit");
+                failed = true;
+                break;
+              }
             }
           }
           if failed {
