@@ -1763,7 +1763,11 @@ async fn socket_server_enforces_max_handshaking_and_rejects_oversized_handshake(
   );
 
   drop(idle);
-  tokio::time::sleep(Duration::from_millis(100)).await;
+  let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+  while server.handshaking_count() > 0 && tokio::time::Instant::now() < drain_deadline {
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+  assert_eq!(server.handshaking_count(), 0);
 
   let client = SocketClient::from_defaults(HandleMap::new());
   client.connect(&format!("tcp://{addr}")).await.unwrap();
@@ -1816,7 +1820,11 @@ async fn ws_server_enforces_max_handshaking_and_pre_handshake_limit() {
     server.handshaking_count()
   );
   drop(idle);
-  tokio::time::sleep(Duration::from_millis(100)).await;
+  let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+  while server.handshaking_count() > 0 && tokio::time::Instant::now() < drain_deadline {
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+  assert_eq!(server.handshaking_count(), 0);
 
   let good = WsClient::from_defaults(HandleMap::new());
   good.connect(&url).await.unwrap();
@@ -1828,18 +1836,24 @@ async fn ws_server_enforces_max_handshaking_and_pre_handshake_limit() {
 #[cfg(unix)]
 #[tokio::test]
 async fn unix_socket_liveness_probe_and_inode_ownership_guard() {
+  use philia_connect::socket::{MAX_UNIX_SOCKET_PATH_LEN, unix_socket_bind_path};
+  use std::os::unix::ffi::OsStrExt;
   use std::os::unix::fs::MetadataExt;
+  use std::path::PathBuf;
 
-  let dir = std::env::temp_dir().join(format!(
-    "philia-rs-uds-guard-{}-{}",
-    std::process::id(),
-    std::time::SystemTime::now()
-      .duration_since(std::time::UNIX_EPOCH)
-      .unwrap()
-      .as_nanos()
-  ));
-  std::fs::create_dir_all(&dir).unwrap();
+  // Use a short `/tmp` directory (canonicalized for macOS `/private/tmp`) so `sock_path` and
+  // `stale_path` stay well under `MAX_UNIX_SOCKET_PATH_LEN` (`103` bytes on macOS/BSD) and bind
+  // directly without triggering overlong hash redirection.
+  let short_id = &philia_util::new_ulid()[16..];
+  let raw_dir = PathBuf::from(format!("/tmp/ph-guard-{short_id}"));
+  std::fs::create_dir_all(&raw_dir).unwrap();
+  let dir = std::fs::canonicalize(&raw_dir).unwrap_or(raw_dir);
   let sock_path = dir.join("test.sock");
+  assert!(
+    sock_path.as_os_str().as_bytes().len() <= MAX_UNIX_SOCKET_PATH_LEN,
+    "test socket path {} exceeds MAX_UNIX_SOCKET_PATH_LEN ({MAX_UNIX_SOCKET_PATH_LEN})",
+    sock_path.display()
+  );
   let uri = format!("unix://{}", sock_path.display());
 
   let h_a = HandleMap::new();
@@ -1885,7 +1899,7 @@ async fn unix_socket_liveness_probe_and_inode_ownership_guard() {
   {
     let _dead = std::os::unix::net::UnixListener::bind(&stale_path).unwrap();
   }
-  assert!(stale_path.exists());
+  assert!(std::fs::symlink_metadata(&stale_path).is_ok());
   let stale_uri = format!("unix://{}", stale_path.display());
   let h_c = HandleMap::new();
   h_c.set("who", |_p, _c| async { Ok(json!("C")) });
@@ -1896,6 +1910,21 @@ async fn unix_socket_liveness_probe_and_inode_ownership_guard() {
   assert_eq!(client_c.request_raw("who", json!({})).await.unwrap(), "C");
   client_c.close().await;
   server_c.close().await;
+
+  // Overlong path mapped via `unix_socket_bind_path` also enforces live AddrInUse protection
+  let long_dir = dir.join("a".repeat(64)).join("b".repeat(64));
+  std::fs::create_dir_all(&long_dir).unwrap();
+  let long_sock = long_dir.join("overlong.sock");
+  assert!(long_sock.as_os_str().as_bytes().len() > MAX_UNIX_SOCKET_PATH_LEN);
+  let hashed_bind = unix_socket_bind_path(&long_sock);
+  let long_uri = format!("unix://{}", long_sock.display());
+  let srv_long = SocketServer::from_defaults(HandleMap::new());
+  srv_long.listen(&long_uri).await.unwrap();
+  assert!(std::fs::symlink_metadata(&hashed_bind).is_ok());
+  let dup_long = SocketServer::from_defaults(HandleMap::new());
+  assert!(dup_long.listen(&long_uri).await.is_err());
+  srv_long.close().await;
+  assert!(std::fs::symlink_metadata(&hashed_bind).is_err());
 
   let _ = std::fs::remove_dir_all(&dir);
 }
